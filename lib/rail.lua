@@ -240,8 +240,8 @@ local function build_rail_rows(block)
           expanded = is_open,
           raw = pr,
           label = indent .. (is_open and "▾ " or "▸ ") .. (pr.name or "(project)"),
-          end_text = "",
-          end_style = ui.styles.dim,
+          end_text = "    +",
+          end_style = ui.styles.new_action,
           style = ui.styles.project,
         }
         if is_open then
@@ -374,6 +374,26 @@ local function build_rail_rows(block)
 
   append_level("", 0)
   return rows, any_working
+end
+
+local function find_project_info(data, ws_id)
+  if not ws_id or ws_id == "" then return nil end
+  local workspaces = (data and data.workspaces) or {}
+  local root_ws = workspaces[""]
+  local root_concrete = root_ws and root_ws.info and root_ws.info.workspace
+  if root_concrete and ws_id == root_concrete then return nil end
+  local ws = workspaces[ws_id]
+  if ws and ws.info and ws.info.name and ws.info.name ~= "" then
+    return { workspace = ws_id, name = ws.info.name }
+  end
+  for _, w in pairs(workspaces) do
+    for _, ch in ipairs(w.children or {}) do
+      if ch.workspace == ws_id and not (ch.leaf == true or ch.kind == "pi.sessions.session") then
+        return { workspace = ch.workspace, name = ch.name or "Project" }
+      end
+    end
+  end
+  return nil
 end
 
 local function activate_row(block, new_split)
@@ -553,6 +573,16 @@ function M.register()
           sync_expanded(block)
           block:redraw()
         end,
+        expand_project = function(ws_id)
+          if not ws_id or ws_id == "" then return end
+          local exp = block.state.expanded or {}
+          if not exp[ws_id] then
+            exp[ws_id] = true
+            block.state.expanded = exp
+            sync_expanded(block)
+            block:redraw()
+          end
+        end,
       })
 
       bridge.on_status("rail:" .. block.id, function()
@@ -629,6 +659,16 @@ function M.register()
           block.cache.selected = idx
           local r = (block.cache.rows or {})[idx]
           if r and r.kind ~= "header" then
+            if r.kind == "project" and x >= (block.cache.frame_w or 30) - 3 then
+              block:redraw()
+              hub.navigate(block.id, {
+                mode = "start",
+                title = "New · " .. (r.name or "Project"),
+                project_workspace = r.workspace,
+                project_name = r.name or "Project",
+              })
+              return
+            end
             -- Single-click activates sessions, projects, things, and actions immediately!
             if r.kind ~= "archived" or prev == idx or (ev.clicks or 1) >= 2 then
               activate_row(block, false)
@@ -640,12 +680,12 @@ function M.register()
       end,
     },
     keys = {
-      ["ctrl+b"] = function() hub.focus_main() end,
+      ["ctrl+b"] = function(block) hub.focus_main(block.id) end,
     },
     key = function(block, ev)
       local k, ch = ui.key_match(ev)
       if k == "ctrl+b" or (ev and ev.ctrl and k == "b") then
-        hub.focus_main()
+        hub.focus_main(block.id)
         return
       end
       if block.cache.filtering then
@@ -677,7 +717,7 @@ function M.register()
         end
         return
       elseif k == "tab" then
-        hub.focus_main()
+        hub.focus_main(block.id)
         return
       elseif ch == "j" or k == "down" then
         move_selection(block, 1)
@@ -703,7 +743,28 @@ function M.register()
         block.cache.filtering = true
         block:redraw()
       elseif ch == "n" then
-        hub.navigate(block.id, { mode = "start", title = "New Session" })
+        if r and r.kind == "project" then
+          hub.navigate(block.id, {
+            mode = "start",
+            title = "New · " .. (r.name or "Project"),
+            project_workspace = r.workspace,
+            project_name = r.name or "Project",
+          })
+        elseif r and r.kind == "session" and r.parent and r.parent ~= "" then
+          local proj = find_project_info(block.cache.data, r.parent)
+          if proj then
+            hub.navigate(block.id, {
+              mode = "start",
+              title = "New · " .. proj.name,
+              project_workspace = proj.workspace,
+              project_name = proj.name,
+            })
+          else
+            hub.navigate(block.id, { mode = "start", title = "New Session" })
+          end
+        else
+          hub.navigate(block.id, { mode = "start", title = "New Session" })
+        end
       elseif ch == "N" or ch == "P" then
         prompt_new_project(block)
       elseif ch == "t" then
@@ -857,7 +918,7 @@ function M.register()
         local list_opts = {
           items = items,
           columns = {
-            { width = "auto" },
+            { width = math.max(10, mid.width - 7) },
             { width = 6 },
           },
           selected = block.cache.selected or 1,

@@ -631,6 +631,9 @@ end
 
 -- Resolve full block location ({ session_id, window_id, layer_id, block_id }).
 function M.resolve_block(anchor_block_id)
+  if not anchor_block_id or anchor_block_id == "" then
+    return nil, "Missing block id"
+  end
   local resolved, rerr = rex.call("target.resolve", {
     kinds = { "block" },
     queries = { anchor_block_id },
@@ -639,6 +642,9 @@ function M.resolve_block(anchor_block_id)
     local first = resolved.results[1]
     if first and first.status == "resolved" and first.target then
       return first.target
+    end
+    if first and first.status == "not_found" then
+      return nil, "Block not found"
     end
   end
   local sid, serr = M.resolve_session(anchor_block_id)
@@ -652,8 +658,11 @@ function M.resolve_block(anchor_block_id)
   })
   if r2 and type(r2.results) == "table" then
     local f2 = r2.results[1]
-    if f2 and f2.target then
+    if f2 and f2.status == "resolved" and f2.target then
       return f2.target
+    end
+    if f2 and f2.status == "not_found" then
+      return nil, "Block not found"
     end
   end
   return { session_id = sid, block_id = anchor_block_id }

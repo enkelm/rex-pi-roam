@@ -264,6 +264,7 @@ function M.new(ctx)
     local mention_cands = at_info and build_mention_candidates(block, at_info.query) or nil
     local pop_h = slash_matches and slash_popup_height(slash_matches) or mention_popup_height(at_info, mention_cands)
     local col = ui.center_column(mid, 76)
+    local col_x0 = mid.width > 76 and math.floor((mid.width - 76) / 2) or 0
     local needed_h = 12 + (has_multiline and 1 or 0) + pop_h
     local pad_top = math.max(1, math.floor((col.height - needed_h) / 2))
     local _, center = col:cut_top(pad_top)
@@ -275,32 +276,70 @@ function M.new(ctx)
 
     local where_spans
     local where_w
+    local proj_x_rel, proj_w
+    local folder_x_rel, folder_w
     if block.cache.start_project then
-      local p_txt = "[" .. block.cache.start_project.name .. "]"
+      local prefix = "Work on "
+      local p_txt = "[" .. block.cache.start_project.name .. " ▾]"
       where_spans = {
-        { text = "Work on ", style = st.dim },
+        { text = prefix, style = st.dim },
         { text = p_txt, style = st.project },
       }
-      where_w = 8 + rex.text.width(p_txt)
+      proj_x_rel = rex.text.width(prefix)
+      proj_w = rex.text.width(p_txt)
+      where_w = proj_x_rel + proj_w
       if block.cache.start_folder then
-        local f_txt = "[" .. ui.short_path(block.cache.start_folder) .. "]"
-        where_spans[#where_spans + 1] = { text = " in ", style = st.dim }
+        local sep = " in "
+        local f_txt = "[" .. ui.short_path(block.cache.start_folder) .. " ▾]"
+        where_spans[#where_spans + 1] = { text = sep, style = st.dim }
         where_spans[#where_spans + 1] = { text = f_txt, style = st.location }
-        where_w = where_w + 4 + rex.text.width(f_txt)
+        folder_x_rel = where_w + rex.text.width(sep)
+        folder_w = rex.text.width(f_txt)
+        where_w = folder_x_rel + folder_w
       end
     elseif block.cache.start_folder then
-      local f_txt = "[" .. ui.short_path(block.cache.start_folder) .. "]"
+      local prefix = "Work "
+      local p_txt = "[without a project ▾]"
+      local sep = " in "
+      local f_txt = "[" .. ui.short_path(block.cache.start_folder) .. " ▾]"
       where_spans = {
-        { text = "Work in ", style = st.dim },
+        { text = prefix, style = st.dim },
+        { text = p_txt, style = st.accent },
+        { text = sep, style = st.dim },
         { text = f_txt, style = st.location },
       }
-      where_w = 8 + rex.text.width(f_txt)
+      proj_x_rel = rex.text.width(prefix)
+      proj_w = rex.text.width(p_txt)
+      folder_x_rel = proj_x_rel + proj_w + rex.text.width(sep)
+      folder_w = rex.text.width(f_txt)
+      where_w = folder_x_rel + folder_w
     else
-      where_spans = { { text = "Work [without a project]", style = st.dim } }
-      where_w = 24
+      local prefix = "Work "
+      local p_txt = "[without a project ▾]"
+      where_spans = {
+        { text = prefix, style = st.dim },
+        { text = p_txt, style = st.accent },
+      }
+      proj_x_rel = rex.text.width(prefix)
+      proj_w = rex.text.width(p_txt)
+      where_w = proj_x_rel + proj_w
     end
     local wpad = math.max(1, math.floor((center.width - where_w) / 2))
     ui.print_spans(center, wpad, 5, where_spans)
+
+    local where_y = 2 + pad_top + 5
+    block.cache.hit.start_project = {
+      y = where_y,
+      x1 = col_x0 + wpad + proj_x_rel,
+      x2 = col_x0 + wpad + proj_x_rel + proj_w - 1,
+    }
+    if folder_x_rel and folder_w then
+      block.cache.hit.start_folder = {
+        y = where_y,
+        x1 = col_x0 + wpad + folder_x_rel,
+        x2 = col_x0 + wpad + folder_x_rel + folder_w - 1,
+      }
+    end
 
     local _, comp_area = center:cut_top(6)
     local comp_start_y = 2 + pad_top + 6 + 1
@@ -324,12 +363,11 @@ function M.new(ctx)
     end
 
     hints_row:hints{
-      { key = "↵", label = "start session" },
+      { key = "^K", label = "project" },
       { key = "^P", label = "model" },
       { key = "^W", label = "folder" },
-      { key = "^K", label = "project" },
+      { key = "^E", label = "nvim" },
       { key = "^B", label = "rail" },
-      { key = "/", label = "commands" },
     }
   end
 
@@ -812,8 +850,12 @@ function M.new(ctx)
       if ch == "i" or k == "enter" then
         block.cache.composing = true
         block:redraw()
+      elseif ch == "p" then
+        open_native_modal(block, "project")
       elseif ch == "m" then
         open_native_modal(block, "model")
+      elseif ch == "w" then
+        open_native_modal(block, "location")
       elseif ch == "s" then
         open_native_modal(block, "search", { mode = "search", title = "Search" })
       elseif ch == "I" then

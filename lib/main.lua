@@ -19,6 +19,7 @@ local DETAIL_NAMES = { "Answers", "Standard", "Thinking", "Every step" }
 local SLASH_COMMANDS = {
   { cmd = "/compact",        args = "[note]", desc = "Compact context",                 takes_args = true },
   { cmd = "/model",          args = "",       desc = "Choose model & thinking" },
+  { cmd = "/project",        args = "",       desc = "Choose project for new session" },
   { cmd = "/steps",          args = "",       desc = "Inspect tool steps" },
   { cmd = "/folder",         args = "",       desc = "Working folder & machine" },
   { cmd = "/plugins",        args = "",       desc = "Manage Pi Roam plugins" },
@@ -699,11 +700,26 @@ navigate_to = function(block, target)
     end)
   elseif block.state.mode == "start" then
     block.cache.composing = true
-    block.cache.start_project = nil
+    local pw = target.project_workspace
+    local pn = target.project_name
+    if (not pw or pw == "") and type(target.project) == "table" then
+      pw = target.project.workspace
+      pn = pn or target.project.name
+    end
+    if pw and pw ~= "" then
+      local pname = (pn and pn ~= "") and pn or "Project"
+      block.cache.start_project = { workspace = pw, name = pname }
+      block.state.project_workspace = pw
+      block.state.project_name = pname
+    else
+      block.cache.start_project = nil
+      block.state.project_workspace = ""
+      block.state.project_name = ""
+    end
     block.cache.start_folder = nil
     block.cache.start_machine = nil
     restore_draft(block)
-    block:set_title("Pi Roam · New")
+    block:set_title(block.cache.start_project and ("New · " .. block.cache.start_project.name) or "Pi Roam · New")
   elseif block.state.mode == "home" then
     block.cache.composing = false
     block:set_title("Pi Roam · Home")
@@ -1078,6 +1094,14 @@ local function run_slash_command(block, text)
     block:redraw()
     open_native_modal(block, "model")
     return true
+  elseif cl == "/project" then
+    block.cache.composer.text = ""
+    block:redraw()
+    if block.state.mode ~= "start" then
+      navigate_to(block, { mode = "start", title = "New Session" })
+    end
+    open_native_modal(block, "project")
+    return true
   elseif cl == "/terminal" or cl == "/term" then
     block.cache.composer.text = ""
     if block.state.mode == "chat" then
@@ -1323,6 +1347,9 @@ local function submit_chat_or_start(block)
       end
       local sid = res.workspace
       block:after(0, function()
+        if parent ~= "" then
+          hub.expand_project_in_rails(parent)
+        end
         navigate_to(block, { mode = "chat", session = sid, title = title })
         hub.active_target = { mode = "chat", session = sid, title = title }
         hub.redraw_rails()
@@ -2060,6 +2087,8 @@ function M.register()
         thing = { type = "string" },
         kind = { type = "string" },
         title = { type = "string" },
+        project_workspace = { type = "string" },
+        project_name = { type = "string" },
       },
     },
     create = function(block)
@@ -2087,12 +2116,28 @@ function M.register()
             start_thinking = block.cache.start_thinking,
             start_folder = block.cache.start_folder,
             start_machine = block.cache.start_machine,
+            start_project = block.cache.start_project,
           }
         end,
         apply_model = function(choice) apply_model_choice(block, choice) end,
         apply_location = function(loc) apply_location_choice(block, loc) end,
         set_start_project = function(proj)
-          block.cache.start_project = proj
+          if proj and proj.workspace and proj.workspace ~= "" then
+            local pname = (proj.name and proj.name ~= "") and proj.name or "Project"
+            block.cache.start_project = { workspace = proj.workspace, name = pname }
+            block.state.project_workspace = proj.workspace
+            block.state.project_name = pname
+            if block.state.mode == "start" then
+              block:set_title("New · " .. pname)
+            end
+          else
+            block.cache.start_project = nil
+            block.state.project_workspace = ""
+            block.state.project_name = ""
+            if block.state.mode == "start" then
+              block:set_title("Pi Roam · New")
+            end
+          end
           block:redraw()
         end,
         execute_add_pane = function(item) execute_add_pane(block, item) end,
@@ -2126,6 +2171,8 @@ function M.register()
         thing = block.state.thing or (block.options and block.options.thing) or "",
         kind = block.state.kind or (block.options and block.options.kind) or "",
         title = block.state.title or (block.options and block.options.title) or "",
+        project_workspace = block.state.project_workspace or (block.options and block.options.project_workspace) or "",
+        project_name = block.state.project_name or (block.options and block.options.project_name) or "",
       }
       navigate_to(block, initial)
     end,
@@ -2218,6 +2265,14 @@ function M.register()
 
         -- Chat & Start interactive dock / warning / composer / footer regions
         if mode == "chat" or mode == "start" then
+          if mode == "start" and in_rect(x, y, hit.start_project) then
+            open_native_modal(block, "project")
+            return
+          end
+          if mode == "start" and in_rect(x, y, hit.start_folder) then
+            open_native_modal(block, "location")
+            return
+          end
           if in_rect(x, y, hit.running_term) and mode == "chat" then
             execute_add_pane(block, { id = "attach_term", terminal = hit.running_term.terminal })
             return
@@ -2312,7 +2367,7 @@ function M.register()
       end,
     },
     keys = {
-      ["ctrl+b"] = function() hub.focus_rail() end,
+      ["ctrl+b"] = function(block) hub.focus_rail(block.id) end,
       ["ctrl+p"] = function(block)
         local m = block.state.mode or "start"
         if m == "chat" or m == "start" then open_native_modal(block, "model") end
@@ -2364,7 +2419,7 @@ function M.register()
           if move_mention_sel(block, -1) then return end
         end
         if m == "start" then
-          screens.cycle_start_project(block)
+          open_native_modal(block, "project")
         end
       end,
     },
@@ -2373,7 +2428,7 @@ function M.register()
       local mode = block.state.mode or "start"
 
       if k == "ctrl+b" or (ev and ev.ctrl and k == "b") then
-        hub.focus_rail()
+        hub.focus_rail(block.id)
         return
       end
 
@@ -2405,7 +2460,7 @@ function M.register()
         if (k == "ctrl+k" or (ev and ev.ctrl and k == "k")) then
           if block.cache.composing and (move_slash_sel(block, -1) or move_mention_sel(block, -1)) then return end
           if mode == "start" then
-            screens.cycle_start_project(block)
+            open_native_modal(block, "project")
             return
           end
         end

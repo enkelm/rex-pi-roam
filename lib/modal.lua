@@ -1,7 +1,7 @@
 -- Native Rex floating window block (`com.enkelm.piroam.modal`).
 -- Renders Pi Roam pickers & popups cleanly in native Rex floating layers (`rex.session.new_layer`)
 -- over Chat & Rail instead of overtaking the entire pane:
---   Pickers (lib/modals/pickers.lua): model | location | add_pane | rail_menu
+--   Pickers (lib/modals/pickers.lua): model | location | project | add_pane | rail_menu
 --   Panels  (lib/modals/panels.lua):  search | steps | figures | subagents | inbox | plugins | share | text_popup
 
 local bridge = require("rex-pi-roam.lib.bridge")
@@ -22,6 +22,7 @@ M.BOUNDS = {
   inbox      = { 0.19, 0.14, 0.62, 0.66 },
   steps      = { 0.14, 0.10, 0.72, 0.78 },
   location   = { 0.22, 0.18, 0.56, 0.58 },
+  project    = { 0.24, 0.18, 0.52, 0.56 },
   rail_menu  = { 0.25, 0.20, 0.50, 0.54 },
   plugins    = { 0.16, 0.12, 0.68, 0.72 },
   text_popup = { 0.18, 0.14, 0.64, 0.70 },
@@ -37,6 +38,7 @@ M.LABELS = {
   inbox      = "Inbox",
   steps      = "Steps Inspector",
   location   = "Working Folder & Machine",
+  project    = "Choose Project",
   rail_menu  = "Actions",
   plugins    = "Plugins",
   text_popup = "Summary",
@@ -160,6 +162,8 @@ end
 -- Modals with always-active text input (q types into field instead of closing).
 local TEXT_INPUT_MODALS = {
   model = true,
+  add_pane = true,
+  project = true,
   search = true,
   plugins = true, -- plugins handles q itself when not filtering
 }
@@ -172,7 +176,7 @@ function M.register()
     options = {
       type = "object",
       properties = {
-        kind = { type = "string", description = "model, add_pane, search, figures, subagents, inbox, steps, location, rail_menu, plugins, share, or text_popup." },
+        kind = { type = "string", description = "model, add_pane, project, search, figures, subagents, inbox, steps, location, rail_menu, plugins, share, or text_popup." },
         source_block_id = { type = "string" },
       },
     },

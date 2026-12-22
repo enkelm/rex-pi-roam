@@ -1,5 +1,5 @@
 -- Picker modals for `com.enkelm.piroam.modal`:
---   model | location | add_pane | rail_menu
+--   model | location | project | add_pane | rail_menu
 
 local bridge = require("rex-pi-roam.lib.bridge")
 local hub = require("rex-pi-roam.lib.hub")
@@ -716,8 +716,36 @@ function M.new(ctx)
     return items
   end
 
+  local function filter_add_pane_items(items, query)
+    local q = (query or ""):lower():match("^%s*(.-)%s*$")
+    if q == "" then return items or {} end
+    local tokens = {}
+    for tok in q:gmatch("%S+") do tokens[#tokens + 1] = tok end
+    local out = {}
+    local pending_header = nil
+    for _, it in ipairs(items or {}) do
+      if it.header then
+        pending_header = it
+      else
+        local hay = (tostring(it.label or "") .. " " .. tostring(it.desc or "") .. " " .. tostring(it.id or "")):lower()
+        local ok = true
+        for _, tok in ipairs(tokens) do
+          if not hay:find(tok, 1, true) then ok = false break end
+        end
+        if ok then
+          if pending_header then
+            out[#out + 1] = pending_header
+            pending_header = nil
+          end
+          out[#out + 1] = it
+        end
+      end
+    end
+    return out
+  end
+
   local function execute_add_pane_choice(block, item)
-    if not item then return end
+    if not item or item.header then return end
     local main_entry = source_main(block)
     close_self(block)
     if main_entry and main_entry.actions and main_entry.actions.execute_add_pane then
@@ -728,69 +756,348 @@ function M.new(ctx)
   end
 
   local add_pane = {
+    init = function(block)
+      local items = build_add_pane_items(block)
+      block.cache.sel = skip_headers(items, 0, 1)
+    end,
+    esc = function(block)
+      if (block.cache.search_field.text or "") ~= "" then
+        block.cache.search_field.text = ""
+        block.cache.sel = skip_headers(build_add_pane_items(block), 0, 1)
+        block:redraw()
+        return true
+      end
+      return false
+    end,
     move = function(block, delta)
-      local count = #build_add_pane_items(block)
-      if count <= 0 then return end
-      block.cache.sel = math.max(1, math.min(count, (block.cache.sel or 1) + delta))
+      local items = filter_add_pane_items(build_add_pane_items(block), block.cache.search_field.text)
+      if #items <= 0 then return end
+      block.cache.sel = skip_headers(items, block.cache.sel or 1, delta)
+      block:redraw()
+    end,
+    paste = function(block, clean)
+      pcall(function() block.cache.search_field:insert(clean) end)
+      local items = filter_add_pane_items(build_add_pane_items(block), block.cache.search_field.text)
+      block.cache.sel = skip_headers(items, 0, 1)
       block:redraw()
     end,
     activate_row = function(block, _, it)
       execute_add_pane_choice(block, it)
     end,
-    key = function(block, _, k, ch)
-      local items = build_add_pane_items(block)
-      local num = tonumber(ch)
-      if num and num >= 1 and num <= #items then
-        execute_add_pane_choice(block, items[num])
-      elseif ch == "j" or k == "down" then
+    key = function(block, ev, k)
+      local items = filter_add_pane_items(build_add_pane_items(block), block.cache.search_field.text)
+      if k == "down" or k == "ctrl+j" or (ev and ev.ctrl and k == "j") then
         if #items > 0 then
-          block.cache.sel = math.max(1, math.min(#items, (block.cache.sel or 1) + 1))
+          block.cache.sel = skip_headers(items, block.cache.sel or 1, 1)
           block:redraw()
         end
-      elseif ch == "k" or k == "up" then
+      elseif k == "up" or k == "ctrl+k" or (ev and ev.ctrl and k == "k") then
         if #items > 0 then
-          block.cache.sel = math.max(1, math.min(#items, (block.cache.sel or 1) - 1))
+          block.cache.sel = skip_headers(items, block.cache.sel or 1, -1)
           block:redraw()
         end
       elseif k == "enter" then
         execute_add_pane_choice(block, items[block.cache.sel or 1])
+      else
+        local prev = block.cache.search_field.text or ""
+        block.cache.search_field:key(ev)
+        if (block.cache.search_field.text or "") ~= prev then
+          local next_items = filter_add_pane_items(build_add_pane_items(block), block.cache.search_field.text)
+          block.cache.sel = skip_headers(next_items, 0, 1)
+        end
+        block:redraw()
       end
     end,
     draw = function(block, frame)
       local st = ui.styles
       local top, rest = frame:cut_top(2)
       top:row(1):print(2, 1, st.plus_action("+ Add Pane to Session"))
-      top:row(1):print_right(1, st.dim("1-6 or ↵ · Esc "))
+      top:row(1):print_right(1, st.dim("Esc to close "))
       ui.hline(top:row(2), 1, st.border_focus)
 
-      local mid, foot = rest:cut_bottom(1)
-      local items = build_add_pane_items(block)
-      block.cache.items = items
-      if (block.cache.sel or 1) > #items then
-        block.cache.sel = math.max(1, #items)
+      local srow, after_s = rest:cut_top(2)
+      srow:row(1):print(2, 1, st.accent("⌕ "))
+      local _, sfield = srow:row(1):cut_left(3)
+      sfield:field(block.cache.search_field, {
+        focused = true,
+        placeholder = "Filter panes (files, terminal, git, widget…)",
+      })
+      if (block.cache.search_field.text or "") == "" then
+        ui.print_spans(sfield, 2, 1, {
+          { text = "Filter panes (files, terminal, git, widget…)", style = st.dim },
+        })
       end
+      ui.hline(srow:row(2), 1, st.divider)
 
-      local litems = {}
-      for _, it in ipairs(items) do
-        litems[#litems + 1] = {
-          (it.num_st or st.bold)(" " .. tostring(it.num or "·")),
-          st.bold(it.label),
-          st.dim(it.desc),
+      local mid, foot = after_s:cut_bottom(1)
+      local items = filter_add_pane_items(build_add_pane_items(block), block.cache.search_field.text)
+      block.cache.items = items
+      if #items == 0 then
+        mid:print(2, 2, st.dim("No matching panes."))
+        block.cache.list = nil
+      else
+        if (block.cache.sel or 1) > #items or (block.cache.sel or 1) < 1 then
+          block.cache.sel = skip_headers(items, 0, 1)
+        elseif items[block.cache.sel] and items[block.cache.sel].header then
+          block.cache.sel = skip_headers(items, block.cache.sel, 1)
+        end
+
+        local litems = {}
+        for _, it in ipairs(items) do
+          if it.header then
+            litems[#litems + 1] = {
+              st.dim("──"),
+              st.dim(it.label or ""),
+              st.dim(""),
+            }
+          else
+            litems[#litems + 1] = {
+              (it.num_st or st.bold)(" " .. tostring(it.num or "·")),
+              st.bold(it.label),
+              st.dim(it.desc),
+            }
+          end
+        end
+        block.cache.list = mid:list{
+          items = litems,
+          columns = {
+            { width = 3 },
+            { width = 36 },
+            { width = "auto" },
+          },
+          selected = block.cache.sel or 1,
         }
       end
-      block.cache.list = mid:list{
-        items = litems,
-        columns = {
-          { width = 3 },
-          { width = 36 },
-          { width = "auto" },
-        },
-        selected = block.cache.sel or 1,
-      }
       foot:hints{
-        { key = "1-6", label = "quick open" },
-        { key = "j/k", label = "move" },
+        { key = "Type", label = "filter" },
+        { key = "↑↓/^J^K", label = "move" },
         { key = "↵", label = "open split" },
+        { key = "Esc", label = "close" },
+      }
+    end,
+  }
+
+  -- 3b. Project picker (for Start screen) ------------------------------------
+  local function build_project_items()
+    local st = ui.styles
+    local data = hub.rail_data or {}
+    local workspaces = data.workspaces or {}
+
+    local items = {
+      {
+        none = true,
+        workspace = "",
+        name = "(Without a project)",
+        badge = "ROOT",
+        badge_st = st.dim,
+        detail = "Top-level session",
+      },
+    }
+
+    local seen = {}
+    local function visit(ws_id, parent_path)
+      local ws = workspaces[ws_id]
+      if not ws then return end
+      local projs = {}
+      for _, ch in ipairs(ws.children or {}) do
+        if not (ch.leaf == true or ch.kind == "pi.sessions.session") and ch.workspace and not seen[ch.workspace] then
+          projs[#projs + 1] = ch
+        end
+      end
+      table.sort(projs, function(a, b)
+        return (a.name or ""):lower() < (b.name or ""):lower()
+      end)
+      for _, pr in ipairs(projs) do
+        seen[pr.workspace] = true
+        local pname = pr.name or "(project)"
+        items[#items + 1] = {
+          workspace = pr.workspace,
+          name = pname,
+          badge = "PROJ",
+          badge_st = st.project,
+          detail = parent_path ~= "" and ("in " .. parent_path) or "Project",
+        }
+        visit(pr.workspace, parent_path ~= "" and (parent_path .. " / " .. pname) or pname)
+      end
+    end
+
+    visit("", "")
+
+    -- Also catch any container children in other cached workspace entries not reachable from ""
+    local extras = {}
+    for _, ws in pairs(workspaces) do
+      for _, ch in ipairs(ws.children or {}) do
+        if not (ch.leaf == true or ch.kind == "pi.sessions.session") and ch.workspace and not seen[ch.workspace] then
+          seen[ch.workspace] = true
+          extras[#extras + 1] = ch
+        end
+      end
+    end
+    table.sort(extras, function(a, b)
+      return (a.name or ""):lower() < (b.name or ""):lower()
+    end)
+    for _, pr in ipairs(extras) do
+      items[#items + 1] = {
+        workspace = pr.workspace,
+        name = pr.name or "(project)",
+        badge = "PROJ",
+        badge_st = st.project,
+        detail = "Project",
+      }
+    end
+
+    return items
+  end
+
+  local function filter_project_items(items, query)
+    local q = (query or ""):lower():match("^%s*(.-)%s*$")
+    if q == "" then return items or {} end
+    local tokens = {}
+    for tok in q:gmatch("%S+") do tokens[#tokens + 1] = tok end
+    local out = {}
+    for _, it in ipairs(items or {}) do
+      local hay = (tostring(it.name or "") .. " " .. tostring(it.detail or "")):lower()
+      local ok = true
+      for _, tok in ipairs(tokens) do
+        if not hay:find(tok, 1, true) then ok = false break end
+      end
+      if ok then out[#out + 1] = it end
+    end
+    return out
+  end
+
+  local function execute_project_choice(block, item)
+    if not item then return end
+    local main_entry = source_main(block)
+    local chosen = (not item.none and item.workspace and item.workspace ~= "")
+      and { workspace = item.workspace, name = item.name }
+      or nil
+    close_self(block)
+    if main_entry and main_entry.actions and main_entry.actions.set_start_project then
+      hub.defer_on_workspace(function()
+        main_entry.actions.set_start_project(chosen)
+      end)
+    end
+  end
+
+  local project = {
+    init = function(block)
+      local items = build_project_items()
+      local cur = source_state(block).start_project
+      block.cache.sel = 1
+      if cur and cur.workspace then
+        for i, it in ipairs(items) do
+          if it.workspace == cur.workspace then
+            block.cache.sel = i
+            break
+          end
+        end
+      end
+    end,
+    esc = function(block)
+      if (block.cache.search_field.text or "") ~= "" then
+        block.cache.search_field.text = ""
+        block.cache.sel = 1
+        block:redraw()
+        return true
+      end
+      return false
+    end,
+    move = function(block, delta)
+      local items = filter_project_items(build_project_items(), block.cache.search_field.text)
+      if #items <= 0 then return end
+      block.cache.sel = math.max(1, math.min(#items, (block.cache.sel or 1) + delta))
+      block:redraw()
+    end,
+    paste = function(block, clean)
+      pcall(function() block.cache.search_field:insert(clean) end)
+      block.cache.sel = 1
+      block:redraw()
+    end,
+    activate_row = function(block, _, it)
+      execute_project_choice(block, it)
+    end,
+    key = function(block, ev, k)
+      local items = filter_project_items(build_project_items(), block.cache.search_field.text)
+      if k == "down" or k == "ctrl+j" or (ev and ev.ctrl and k == "j") then
+        if #items > 0 then
+          block.cache.sel = math.max(1, math.min(#items, (block.cache.sel or 1) + 1))
+          block:redraw()
+        end
+      elseif k == "up" or k == "ctrl+k" or (ev and ev.ctrl and k == "k") then
+        if #items > 0 then
+          block.cache.sel = math.max(1, math.min(#items, (block.cache.sel or 1) - 1))
+          block:redraw()
+        end
+      elseif k == "enter" then
+        execute_project_choice(block, items[block.cache.sel or 1])
+      else
+        local prev = block.cache.search_field.text or ""
+        block.cache.search_field:key(ev)
+        if (block.cache.search_field.text or "") ~= prev then
+          block.cache.sel = 1
+        end
+        block:redraw()
+      end
+    end,
+    draw = function(block, frame)
+      local st = ui.styles
+      local cur = source_state(block).start_project
+      local cur_ws = cur and cur.workspace or ""
+
+      local top, rest = frame:cut_top(2)
+      top:row(1):print(2, 1, st.project("▸ Choose Project"))
+      top:row(1):print_right(1, st.dim("Esc to close "))
+      ui.hline(top:row(2), 1, st.border_focus)
+
+      local srow, after_s = rest:cut_top(2)
+      srow:row(1):print(2, 1, st.accent("⌕ "))
+      local _, sfield = srow:row(1):cut_left(3)
+      sfield:field(block.cache.search_field, {
+        focused = true,
+        placeholder = "Filter projects…",
+      })
+      if (block.cache.search_field.text or "") == "" then
+        ui.print_spans(sfield, 2, 1, {
+          { text = "Filter projects…", style = st.dim },
+        })
+      end
+      ui.hline(srow:row(2), 1, st.divider)
+
+      local mid, foot = after_s:cut_bottom(1)
+      local items = filter_project_items(build_project_items(), block.cache.search_field.text)
+      block.cache.items = items
+      if #items == 0 then
+        mid:print(2, 2, st.dim("No matching projects."))
+        block.cache.list = nil
+      else
+        if (block.cache.sel or 1) > #items then
+          block.cache.sel = math.max(1, #items)
+        end
+        local litems = {}
+        for _, it in ipairs(items) do
+          local is_cur = (it.none and cur_ws == "") or (not it.none and it.workspace == cur_ws)
+          local name_txt = (is_cur and "● " or "  ") .. it.name
+          litems[#litems + 1] = {
+            (it.badge_st or st.project)(it.badge or "PROJ"),
+            is_cur and st.session_active(name_txt) or (it.none and st.dim(name_txt) or st.bold(name_txt)),
+            st.dim(it.detail or ""),
+          }
+        end
+        block.cache.list = mid:list{
+          items = litems,
+          columns = {
+            { width = 5 },
+            { title = "Project", width = "auto" },
+            { width = 18 },
+          },
+          selected = block.cache.sel or 1,
+        }
+      end
+      foot:hints{
+        { key = "Type", label = "filter" },
+        { key = "↑↓/^J^K", label = "move" },
+        { key = "↵", label = "select" },
         { key = "Esc", label = "close" },
       }
     end,
@@ -935,11 +1242,12 @@ function M.new(ctx)
         local ws = row.session or row.workspace or ""
         hub.navigate(anchor, { mode = "settings", workspace = ws, title = (row.name or "Workspace") .. " Settings" })
       elseif id == "new_sess" and row.kind == "project" then
-        local m = source_main(block)
-        hub.navigate(anchor, { mode = "start", title = "New Session" })
-        if m and m.actions and m.actions.set_start_project then
-          m.actions.set_start_project({ workspace = row.workspace, name = row.name })
-        end
+        hub.navigate(anchor, {
+          mode = "start",
+          title = "New · " .. (row.name or "Project"),
+          project_workspace = row.workspace,
+          project_name = row.name or "Project",
+        })
       elseif id == "toggle_exp" and row.kind == "project" then
         local r = hub.get_rail(anchor)
         if r and r.actions and r.actions.toggle_project then
@@ -1065,6 +1373,7 @@ function M.new(ctx)
   return {
     model = model,
     location = location,
+    project = project,
     add_pane = add_pane,
     rail_menu = rail_menu,
   }
