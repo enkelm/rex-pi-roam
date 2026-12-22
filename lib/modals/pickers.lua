@@ -78,6 +78,9 @@ local function build_rail_menu_actions(row)
     out[#out + 1] = { id = "archive",    icon = "▤", icon_st = st.warn,       label = "Archive",            desc = "Archive project & sessions" }
     out[#out + 1] = { id = "delete",     icon = "✕", icon_st = st.err_bold,   label = "Delete…",            desc = "Permanently remove project" }
   elseif row.kind == "thing" then
+    if row.raw and row.raw.isRexWidget then
+      out[#out + 1] = { id = "open_rex_widget", icon = "⊞", icon_st = st.ok_bold, label = "Open as TUI Widget", desc = "Interactive Rex TUI split" }
+    end
     out[#out + 1] = { id = "open",       icon = "▸", icon_st = st.accent,     label = "Inspect / Edit",     desc = "Open Thing in Main" }
     out[#out + 1] = { id = "open_split", icon = "⊞", icon_st = st.cyan,       label = "Open in Split",      desc = "Open Thing in new split" }
     if ui.is_web_thing_kind(row.thing_kind) then
@@ -639,6 +642,18 @@ function M.new(ctx)
     end
     local browser_lbl = ui.browser_label()
     for _, th in ipairs(data.things or {}) do
+      if not th.hidden and th.kind == "pi.markdown-documents.document" and th.isRexWidget == true then
+        items[#items + 1] = {
+          id = "open_rex_widget",
+          thing = th,
+          num = "⊞",
+          num_st = st.ok_bold,
+          label = "TUI Widget: " .. (th.widgetTitle or th.name or "(widget)"),
+          desc = "Interactive Rex TUI split",
+        }
+      end
+    end
+    for _, th in ipairs(data.things or {}) do
       if not th.hidden then
         if th.kind == "pi.html-widgets.widget" then
           items[#items + 1] = {
@@ -658,7 +673,7 @@ function M.new(ctx)
             label = "Canvas: " .. (th.name or "(board)"),
             desc = "Browser split (" .. browser_lbl .. ")",
           }
-        elseif ui.is_content_kind(th.kind) then
+        elseif ui.is_content_kind(th.kind) and not th.isRexWidget then
           items[#items + 1] = {
             id = "open_thing",
             thing = th,
@@ -670,6 +685,20 @@ function M.new(ctx)
         end
       end
     end
+    items[#items + 1] = {
+      id = "create_demo_widget",
+      num = "⊞",
+      num_st = st.accent,
+      label = "TUI Widget: Create Demo Controls",
+      desc = "Create & open interactive demo widget",
+    }
+    items[#items + 1] = {
+      id = "install_widget_guide",
+      num = "✦",
+      num_st = st.ok,
+      label = "TUI Widget: Install Pi Widget Guide",
+      desc = "Teach Pi the rex-widget & browser format",
+    }
     items[#items + 1] = {
       id = "browser_session",
       num = "◎",
@@ -753,7 +782,7 @@ function M.new(ctx)
         items = litems,
         columns = {
           { width = 3 },
-          { width = 34 },
+          { width = 36 },
           { width = "auto" },
         },
         selected = block.cache.sel or 1,
@@ -848,7 +877,20 @@ function M.new(ctx)
 
     close_self(block)
     hub.defer_on_workspace(function()
-      if id == "open" or id == "open_split" then
+      if id == "open_rex_widget" and row.kind == "thing" then
+        local ws = (row.raw and row.raw.from and row.raw.from ~= "" and row.raw.from) or row.workspace or ""
+        local ttl = (row.raw and row.raw.widgetTitle) or row.name or "TUI Widget"
+        local active_sess = (hub.active_target and hub.active_target.session) or ws
+        local conv = tostring((hub.active_target and hub.active_target.conversation) or "1")
+        local _, err = ui.open_split(anchor, "com.enkelm.piroam.widget", ttl, {
+          workspace = ws,
+          thing = row.thing,
+          title = ttl,
+          session = active_sess,
+          conversation = conv,
+        }, { direction = "horizontal", side = "after", ratio = 0.55 })
+        if err then toast_workspace(block, tostring(err), true) end
+      elseif id == "open" or id == "open_split" then
         local new_split = (id == "open_split")
         if row.kind == "session" then
           hub.navigate(anchor, { mode = "chat", session = row.session, title = row.name }, { new_split = new_split })

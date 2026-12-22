@@ -587,7 +587,25 @@ function M.new(ctx)
     local toast_row
     if block.cache.toast then mid, toast_row = mid:cut_bottom(1) end
 
-    if ui.is_web_thing_kind(kind) and mid.height >= 4 then
+    local has_rex_widget = (kind == "pi.markdown-documents.document" and type(data.content and data.content.rexWidget) == "table")
+    if has_rex_widget and mid.height >= 4 then
+      local banner
+      banner, mid = mid:cut_top(2)
+      local brow = banner:row(1)
+      local lx = 2
+      local lead = "⊞ Rex TUI Widget"
+      brow:print(lx, 1, st.ok_bold(lead))
+      lx = lx + rex.text.width(lead) + 2
+      local btn_txt = "[W] Open as Interactive TUI Widget"
+      local bw = rex.text.width(btn_txt)
+      local banner_hits = {}
+      if lx + bw <= brow.width then
+        brow:print(lx, 1, st.accent(btn_txt))
+        banner_hits[#banner_hits + 1] = { id = "open_rex_widget", y = 3, x1 = lx, x2 = lx + bw - 1 }
+      end
+      block.cache.hit.web_banner = banner_hits
+      ui.hline(banner:row(2), 1, st.divider)
+    elseif ui.is_web_thing_kind(kind) and mid.height >= 4 then
       local banner
       banner, mid = mid:cut_top(2)
       local brow = banner:row(1)
@@ -662,7 +680,16 @@ function M.new(ctx)
     elseif kind == "pi.canvas.board" then
       hints_row:hints{ { key = "B", label = ui.browser_label() }, { key = "O", label = "external" }, { key = "S", label = "sign in" }, { key = "j/k", label = "scroll" }, { key = "y", label = "copy" } }
     elseif kind == "pi.markdown-documents.document" or kind == "pi.prompt.instructions" then
-      hints_row:hints{ { key = "E", label = "nvim" }, { key = "a", label = "append" }, { key = "e", label = "edit" }, { key = "j/k", label = "scroll" }, { key = "y", label = "copy" } }
+      local h = {}
+      if has_rex_widget then
+        h[#h + 1] = { key = "W", label = "TUI widget" }
+      end
+      h[#h + 1] = { key = "E", label = "nvim" }
+      h[#h + 1] = { key = "a", label = "append" }
+      h[#h + 1] = { key = "e", label = "edit" }
+      h[#h + 1] = { key = "j/k", label = "scroll" }
+      h[#h + 1] = { key = "y", label = "copy" }
+      hints_row:hints(h)
     else
       hints_row:hints{ { key = "j/k", label = "scroll" }, { key = "H", label = "hide" }, { key = "y", label = "copy" } }
     end
@@ -726,6 +753,19 @@ function M.new(ctx)
               block = block,
               on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
             })
+          elseif bh.id == "open_rex_widget" then
+            local rw = data.content and data.content.rexWidget
+            local wtitle = (type(rw) == "table" and rw.title) or ttl
+            local active_sess = (hub.active_target and hub.active_target.session) or ws
+            local conv = tostring((hub.active_target and hub.active_target.conversation) or "1")
+            local _, werr = ui.open_split(block.id, "com.enkelm.piroam.widget", wtitle, {
+              workspace = ws,
+              thing = block.state.thing,
+              title = wtitle,
+              session = active_sess,
+              conversation = conv,
+            }, { direction = "horizontal", side = "after", ratio = 0.55 })
+            if werr then set_toast(block, tostring(werr), true) end
           elseif bh.id == "edit_html" and tkind == "pi.html-widgets.widget" then
             ui.open_nvim_editor(block, {
               thing = block.state.thing,
@@ -940,6 +980,23 @@ function M.new(ctx)
             title = ttl,
             on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
           })
+          return
+        end
+      end
+      if kind == "pi.markdown-documents.document" and ch == "W" then
+        local rw = data.content and data.content.rexWidget
+        if type(rw) == "table" then
+          local wtitle = rw.title or (data.row and data.row.name) or block.state.title or "TUI Widget"
+          local active_sess = (hub.active_target and hub.active_target.session) or ws
+          local conv = tostring((hub.active_target and hub.active_target.conversation) or "1")
+          local _, werr = ui.open_split(block.id, "com.enkelm.piroam.widget", wtitle, {
+            workspace = ws,
+            thing = block.state.thing,
+            title = wtitle,
+            session = active_sess,
+            conversation = conv,
+          }, { direction = "horizontal", side = "after", ratio = 0.55 })
+          if werr then set_toast(block, tostring(werr), true) end
           return
         end
       end

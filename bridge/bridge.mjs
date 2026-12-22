@@ -39,6 +39,149 @@ function safeClone(val) {
   }
 }
 
+const REX_WIDGET_FENCE_RE = /```rex-widget[^\n]*\r?\n([\s\S]*?)\r?\n```/;
+
+function extractRexWidget(markdown) {
+  if (typeof markdown !== "string" || !markdown.includes("```rex-widget")) {
+    return null;
+  }
+  const m = REX_WIDGET_FENCE_RE.exec(markdown);
+  if (!m) return null;
+  try {
+    const spec = JSON.parse(m[1]);
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) return null;
+    if (spec.version !== 1 && !Array.isArray(spec.items)) return null;
+    return {
+      spec,
+      fullMatch: m[0],
+      start: m.index,
+      end: m.index + m[0].length,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function spliceRexWidgetValues(markdown, newValues) {
+  const parsed = extractRexWidget(markdown);
+  if (!parsed) {
+    throw new Error("Document does not contain a valid ```rex-widget block");
+  }
+  const prevValues = parsed.spec.values && typeof parsed.spec.values === "object" && !Array.isArray(parsed.spec.values)
+    ? parsed.spec.values
+    : {};
+  const incoming = newValues && typeof newValues === "object" && !Array.isArray(newValues)
+    ? newValues
+    : {};
+  const mergedValues = { ...prevValues, ...incoming };
+  const nextSpec = { ...parsed.spec, values: mergedValues };
+  const replacement = "```rex-widget\n" + JSON.stringify(nextSpec, null, 2) + "\n```";
+  const nextMarkdown = markdown.slice(0, parsed.start) + replacement + markdown.slice(parsed.end);
+  return {
+    markdown: nextMarkdown,
+    spec: nextSpec,
+    values: mergedValues,
+  };
+}
+
+const REX_WIDGET_GUIDE_NAME = "Rex Native Widgets & Browser Guide";
+const REX_WIDGET_GUIDE_TEXT = [
+  "# Rex Native TUI Widgets & Browser Guide",
+  "",
+  "## 1. Interactive Controls -> `rex-widget` Doc",
+  "For sliders, toggles, selects, buttons, inputs, gauges, sparklines, tables, tuners, or forms, create/update a `pi.markdown-documents.document` with a ```rex-widget v1 JSON block:",
+  "",
+  "```rex-widget",
+  "{",
+  '  "version":1,"title":"Controls","subtitle":"Adjust & Apply","notify_on_change":false,',
+  '  "defaults":{"temp":0.7,"wire":false,"mode":"PBR","name":"A"},',
+  '  "values":{"temp":0.7,"wire":false,"mode":"PBR","name":"A"},',
+  '  "items":[',
+  '    {"type":"section","label":"Params"},',
+  '    {"type":"slider","id":"temp","label":"Temp","min":0,"max":2,"step":0.05,"unit":"K"},',
+  '    {"type":"toggle","id":"wire","label":"Wireframe"},',
+  '    {"type":"select","id":"mode","label":"Mode","options":["Phong","PBR","Flat"]},',
+  '    {"type":"input","id":"name","label":"Label"},',
+  '    {"type":"gauge","label":"Done","value":0.78,"text":"78%","tone":"ok"},',
+  '    {"type":"sparkline","label":"Frame","values":[12,15,11,9],"unit":"ms"},',
+  '    {"type":"table","headers":["Pass","Time"],"rows":[["Shadow","2.1ms"]]},',
+  '    {"type":"markdown","text":"Note..."},',
+  '    {"type":"buttons","items":[',
+  '      {"id":"apply","label":"Apply","style":"primary","notify":true},',
+  '      {"id":"reset","label":"Reset","action":"reset"}',
+  "    ]}",
+  "  ]",
+  "}",
+  "```",
+  "",
+  "## 2. Two-Way Loop",
+  "Edits update `values` live (surrounding markdown kept). A `notify:true` button sends `[Rex Widget \"<title>\" · action=\"<id>\"]` + JSON `values` to Chat; update gauges/sparklines/tables/notes in the doc.",
+  "",
+  "## 3. 3D/WebGL/SVG/Canvas (`pi.html-widgets.widget`)",
+  "Use HTML widgets only for 2D/3D graphics. Render **on demand** (on events, never idle 60fps `requestAnimationFrame`) for low-CPU rendering in Rex's Ladybird browser; pair a `rex-widget` panel with an on-demand HTML viewport.",
+].join("\n");
+
+const DEMO_REX_WIDGET_SPEC = {
+  version: 1,
+  title: "Shader & Render Controls",
+  subtitle: "Adjust controls and press Apply to notify Pi",
+  notify_on_change: false,
+  defaults: {
+    temperature: 0.7,
+    exposure: 1.0,
+    wireframe: false,
+    shading: "PBR",
+    label: "Scene A",
+  },
+  values: {
+    temperature: 0.7,
+    exposure: 1.0,
+    wireframe: false,
+    shading: "PBR",
+    label: "Scene A",
+  },
+  items: [
+    { type: "section", label: "Lighting & Material" },
+    { type: "slider", id: "temperature", label: "Temperature", min: 0, max: 2, step: 0.05, unit: "K" },
+    { type: "slider", id: "exposure", label: "Exposure", min: -2, max: 4, step: 0.1, unit: "EV" },
+    { type: "toggle", id: "wireframe", label: "Wireframe Overlay" },
+    { type: "select", id: "shading", label: "Shading", options: ["Phong", "PBR", "Flat"] },
+    { type: "input", id: "label", label: "Scene Label" },
+    { type: "section", label: "Live Telemetry" },
+    { type: "gauge", label: "Convergence", value: 0.78, text: "78%", tone: "ok" },
+    { type: "sparkline", label: "Frame ms", values: [12, 15, 11, 9, 14, 10, 8, 9, 7], unit: "ms" },
+    {
+      type: "table",
+      headers: ["Pass", "Time", "Tris"],
+      rows: [
+        ["Shadow", "2.1ms", "42k"],
+        ["Main", "6.4ms", "128k"],
+        ["Post", "1.2ms", "4k"],
+      ],
+    },
+    { type: "markdown", text: "Tip: Use h/l or click slider tracks, Space to toggle, and S or Apply to send values to Pi." },
+    {
+      type: "buttons",
+      items: [
+        { id: "apply", label: "Apply & Notify Pi", style: "primary", notify: true },
+        { id: "reset", label: "Reset Defaults", action: "reset" },
+      ],
+    },
+  ],
+};
+
+const DEMO_REX_WIDGET_MARKDOWN = [
+  "# Rex Controls Demo",
+  "",
+  "This Markdown Document contains an interactive `rex-widget` block. Surrounding Markdown is preserved verbatim whenever controls update.",
+  "",
+  "```rex-widget",
+  JSON.stringify(DEMO_REX_WIDGET_SPEC, null, 2),
+  "```",
+  "",
+  "_Open with `W` from Thing View or click the `⊞` chip in Chat._",
+].join("\n");
+
 async function startWatch(watchable, ctx, onUpdate) {
   if (!watchable || typeof watchable.watch !== "function") {
     return { stop: async () => {}, getValue: () => undefined };
@@ -541,6 +684,93 @@ async function main() {
     return client.get(contractOf(c), params, ctx);
   }
 
+  // Inspect a pi.markdown-documents.document Thing for a valid ```rex-widget block.
+  async function inspectDocRexWidget(workspace, thingId) {
+    let ref = null;
+    try {
+      ref = await holdAndGet(md.DocumentKind, { workspace: workspace ?? PI_WORKSPACE, thing: thingId });
+      const res = await ref.readText({}, ctx);
+      const parsed = extractRexWidget(res?.markdown ?? "");
+      if (parsed) {
+        return { isRexWidget: true, widgetTitle: parsed.spec.title || null };
+      }
+      return { isRexWidget: false, widgetTitle: null };
+    } catch {
+      return { isRexWidget: false, widgetTitle: null };
+    } finally {
+      try { ref?.release?.(); } catch {}
+    }
+  }
+
+  function applyRexWidgetMeta(rows, metaMap) {
+    if (!Array.isArray(rows) || !metaMap || metaMap.size === 0) return rows;
+    return rows.map((r) => {
+      if (r && r.kind === "pi.markdown-documents.document" && r.thing) {
+        const m = metaMap.get(r.thing);
+        if (m && m.isRexWidget) {
+          return { ...r, isRexWidget: true, widgetTitle: m.widgetTitle || r.name };
+        }
+      }
+      return r;
+    });
+  }
+
+  function makeRexWidgetScanner(getWorkspaceId, onMetaUpdated) {
+    const metaMap = new Map(); // thingId -> { isRexWidget, widgetTitle, key }
+    let scanSeq = 0;
+
+    const scanRows = (rows, ownOnly = false) => {
+      const seq = ++scanSeq;
+      const wsId = getWorkspaceId();
+      const candidates = [];
+      for (const r of rows || []) {
+        if (!r || r.hidden || r.kind !== "pi.markdown-documents.document" || !r.thing) continue;
+        if (ownOnly && r.from && wsId && r.from !== wsId) continue;
+        candidates.push(r);
+        if (candidates.length >= 12) break;
+      }
+
+      const activeIds = new Set(candidates.map((r) => r.thing));
+      for (const k of metaMap.keys()) {
+        if (!activeIds.has(k)) metaMap.delete(k);
+      }
+      if (candidates.length === 0) return;
+
+      (async () => {
+        let changed = false;
+        for (const r of candidates) {
+          if (seq !== scanSeq) return;
+          const docWs = r.from || wsId || PI_WORKSPACE;
+          const cacheKey = `${r.updatedAt ?? r.version ?? r.name ?? ""}`;
+          const prev = metaMap.get(r.thing);
+          // Refresh if never scanned or metadata key changed; also allow periodic re-check on list update
+          const info = await inspectDocRexWidget(docWs, r.thing);
+          if (seq !== scanSeq) return;
+          const next = { isRexWidget: info.isRexWidget, widgetTitle: info.widgetTitle, key: cacheKey };
+          if (!prev || prev.isRexWidget !== next.isRexWidget || prev.widgetTitle !== next.widgetTitle) {
+            changed = true;
+          }
+          metaMap.set(r.thing, next);
+        }
+        if (changed && seq === scanSeq) onMetaUpdated();
+      })().catch(() => {});
+    };
+
+    const setDirect = (thingId, spec) => {
+      if (!thingId) return;
+      const prev = metaMap.get(thingId);
+      const next = spec
+        ? { isRexWidget: true, widgetTitle: spec.title || null, key: "" }
+        : { isRexWidget: false, widgetTitle: null, key: "" };
+      metaMap.set(thingId, next);
+      if (!prev || prev.isRexWidget !== next.isRexWidget || prev.widgetTitle !== next.widgetTitle) {
+        onMetaUpdated();
+      }
+    };
+
+    return { metaMap, scanRows, setDirect };
+  }
+
   // Helper: fetch all available models for a workspace via SessionModels + ModelProviderModels
   async function loadProviderModels(workspace, agents = "own") {
     if (!providers.SessionModels || !providersOwn.ModelProviderModels) return [];
@@ -786,8 +1016,16 @@ async function main() {
         const localWatches = [];
         const wsRef = await holdAndGet(Workspace, { workspace: wsId });
         const listRef = await holdAndGet(ThingsList, { workspace: wsId, kind: "", from: "" });
+        const widgetScanner = makeRexWidgetScanner(
+          () => data.info?.workspace || wsId,
+          () => {
+            data.things = applyRexWidgetMeta(data.things, widgetScanner.metaMap);
+            pushNow();
+          },
+        );
         wsWatchers.set(wsId, {
           data,
+          widgetScanner,
           stop: async () => {
             for (const w of localWatches) await w.stop();
             try { wsRef.release?.(); } catch {}
@@ -801,7 +1039,12 @@ async function main() {
         }));
         if (wsRef.makes) localWatches.push(await startWatch(wsRef.makes, ctx, (v) => { data.makes = safeClone(v) || []; pushNow(); }));
         if (wsRef.children) localWatches.push(await startWatch(wsRef.children, ctx, (v) => { data.children = safeClone(v?.rows ?? v ?? []) || []; pushNow(); }));
-        if (listRef.list) localWatches.push(await startWatch(listRef.list, ctx, (v) => { data.things = safeClone(v?.rows ?? v ?? []) || []; pushNow(); }));
+        if (listRef.list) localWatches.push(await startWatch(listRef.list, ctx, (v) => {
+          const rawThings = safeClone(v?.rows ?? v ?? []) || [];
+          data.things = applyRexWidgetMeta(rawThings, widgetScanner.metaMap);
+          widgetScanner.scanRows(rawThings, false);
+          pushNow();
+        }));
       };
 
       const syncExpanded = async (expandedIds = []) => {
@@ -911,6 +1154,14 @@ async function main() {
       let presence = { count: 0, first: [] };
       let elevations = [];
       let debounce = null;
+      const widgetScanner = makeRexWidgetScanner(
+        () => wsInfo?.workspace || session,
+        () => {
+          sessionThings = applyRexWidgetMeta(sessionThings, widgetScanner.metaMap);
+          pushNow();
+        },
+      );
+      entry.notifyRexWidgetDoc = (thingId, spec) => widgetScanner.setDirect(thingId, spec);
 
       const pushNow = () => {
         if (debounce) clearTimeout(debounce);
@@ -938,7 +1189,7 @@ async function main() {
               subagents,
               model: activeModel,
               location: activeLocation,
-              things: sessionThings,
+              things: applyRexWidgetMeta(sessionThings, widgetScanner.metaMap),
               entries,
               firstRawEntryId,
               hasEarlier: Boolean(convView?.before),
@@ -985,7 +1236,9 @@ async function main() {
       if (thingsRef.list) {
         watches.push(await startWatch(thingsRef.list, ctx, async (v) => {
           const rows = v?.rows ?? v ?? [];
-          sessionThings = safeClone(rows) || [];
+          const clonedRows = safeClone(rows) || [];
+          sessionThings = applyRexWidgetMeta(clonedRows, widgetScanner.metaMap);
+          widgetScanner.scanRows(clonedRows, true);
           const agentRow = rows.find((r) => r.kind === "pi.sessions.agent");
           if (agentRow && !agentRef) {
             try {
@@ -1212,9 +1465,15 @@ async function main() {
             const readDoc = async () => {
               try {
                 const res = await thingRef.readText({}, ctx);
-                content = { type: "markdown", markdown: res?.markdown ?? "" };
+                const markdown = res?.markdown ?? "";
+                const parsed = extractRexWidget(markdown);
+                content = {
+                  type: "markdown",
+                  markdown,
+                  rexWidget: parsed ? parsed.spec : null,
+                };
               } catch (err) {
-                content = { type: "markdown", error: String(err?.message || err) };
+                content = { type: "markdown", error: String(err?.message || err), rexWidget: null };
               }
               pushNow();
             };
@@ -1665,9 +1924,145 @@ async function main() {
       }
 
       if (op === "doc_write") {
+        const mdText = String(args.markdown ?? "");
         const ref = await holdAndGet(md.DocumentKind, { workspace: args.workspace ?? PI_WORKSPACE, thing: args.thing });
-        try { await ref.writeText({ markdown: String(args.markdown ?? "") }, ctx); return reply(true, { ok: true }); }
-        finally { ref.release?.(); }
+        try {
+          await ref.writeText({ markdown: mdText }, ctx);
+          const parsed = extractRexWidget(mdText);
+          for (const subEntry of subs.values()) {
+            if (typeof subEntry.notifyRexWidgetDoc === "function") {
+              subEntry.notifyRexWidgetDoc(args.thing, parsed ? parsed.spec : null);
+            }
+          }
+          return reply(true, { ok: true });
+        } finally { ref.release?.(); }
+      }
+
+      if (op === "rex_widget_set_values") {
+        const ws = args.workspace ?? PI_WORKSPACE;
+        const thingId = args.thing;
+        if (!thingId) throw new Error("thing is required");
+        const ref = await holdAndGet(md.DocumentKind, { workspace: ws, thing: thingId });
+        let spliced;
+        try {
+          const cur = await ref.readText({}, ctx);
+          spliced = spliceRexWidgetValues(cur?.markdown ?? "", args.values || {});
+          await ref.writeText({ markdown: spliced.markdown }, ctx);
+        } finally {
+          try { ref.release?.(); } catch {}
+        }
+
+        for (const subEntry of subs.values()) {
+          if (typeof subEntry.notifyRexWidgetDoc === "function") {
+            subEntry.notifyRexWidgetDoc(thingId, spliced.spec);
+          }
+        }
+
+        const notifySession = typeof args.notifySession === "string" ? args.notifySession.trim() : "";
+        let notified = false;
+        if (notifySession !== "") {
+          const convRef = await holdAndGet(sessions.AgentConversation, {
+            session: notifySession,
+            conversation: String(args.notifyConversation || "1"),
+          });
+          try {
+            const widgetTitle = String(spliced.spec?.title || "Widget");
+            const actionName = String(args.actionId || "update");
+            const msgText = [
+              `[Rex Widget "${widgetTitle}" · action="${actionName}"]`,
+              "```json",
+              JSON.stringify(spliced.values, null, 2),
+              "```",
+            ].join("\n");
+            await convRef.submit({
+              parts: [msgText],
+              whenBusy: "steer",
+              to: "agent",
+              requestId: crypto.randomUUID(),
+            }, ctx);
+            notified = true;
+          } finally {
+            try { convRef.release?.(); } catch {}
+          }
+        }
+
+        return reply(true, { ok: true, values: spliced.values, notified });
+      }
+
+      if (op === "install_rex_widget_guide") {
+        const concreteRoot = await resolveConcreteWorkspace(PI_WORKSPACE);
+        const listRef = await holdAndGet(ThingsList, { workspace: PI_WORKSPACE, kind: "pi.prompt.instructions", from: "here" });
+        let existing = null;
+        try {
+          const lw = await listRef.list.watch(ctx);
+          const rows = lw.value?.rows ?? lw.value ?? [];
+          await lw.stop?.();
+          existing = rows.find((r) => r && r.kind === "pi.prompt.instructions" && r.name === REX_WIDGET_GUIDE_NAME && !r.hidden) || null;
+        } finally {
+          try { listRef.release?.(); } catch {}
+        }
+
+        if (existing) {
+          const instRef = await holdAndGet(prompt.InstructionsKind, {
+            workspace: existing.from || concreteRoot,
+            thing: existing.thing,
+          });
+          try {
+            await instRef.set({ text: REX_WIDGET_GUIDE_TEXT }, ctx);
+          } finally {
+            try { instRef.release?.(); } catch {}
+          }
+          return reply(true, {
+            thing: existing.thing,
+            workspace: concreteRoot,
+            created: false,
+            name: REX_WIDGET_GUIDE_NAME,
+          });
+        }
+
+        const wsRef = await holdAndGet(Workspace, { workspace: PI_WORKSPACE });
+        try {
+          const res = await wsRef.makeThing({
+            kind: "pi.prompt.instructions",
+            name: REX_WIDGET_GUIDE_NAME,
+            input: { text: REX_WIDGET_GUIDE_TEXT },
+          }, ctx);
+          return reply(true, {
+            thing: res?.thing,
+            workspace: concreteRoot,
+            created: true,
+            name: REX_WIDGET_GUIDE_NAME,
+          });
+        } finally {
+          try { wsRef.release?.(); } catch {}
+        }
+      }
+
+      if (op === "create_demo_rex_widget") {
+        const ws = args.workspace ?? PI_WORKSPACE;
+        const concreteWs = await resolveConcreteWorkspace(ws);
+        const wsRef = await holdAndGet(Workspace, { workspace: ws });
+        try {
+          const res = await wsRef.makeThing({
+            kind: "pi.markdown-documents.document",
+            name: "Rex Controls Demo",
+            input: { markdown: DEMO_REX_WIDGET_MARKDOWN },
+          }, ctx);
+          if (res?.thing) {
+            for (const subEntry of subs.values()) {
+              if (typeof subEntry.notifyRexWidgetDoc === "function") {
+                subEntry.notifyRexWidgetDoc(res.thing, DEMO_REX_WIDGET_SPEC);
+              }
+            }
+          }
+          return reply(true, {
+            thing: res?.thing,
+            workspace: concreteWs,
+            name: "Rex Controls Demo",
+          });
+        } finally {
+          try { wsRef.release?.(); } catch {}
+        }
       }
       if (op === "widget_write") {
         if (!htmlWidgetsMod.WidgetKind) throw new Error("WidgetKind contract unavailable");

@@ -25,6 +25,8 @@ local SLASH_COMMANDS = {
   { cmd = "/share",          args = "",       desc = "Presence, elevations & roles" },
   { cmd = "/browser",        args = "",       desc = "Open session in embedded browser" },
   { cmd = "/browser-signin", args = "",       desc = "Sign in embedded browser (owner)" },
+  { cmd = "/demo-widget",    args = "",       desc = "Create & open interactive TUI widget" },
+  { cmd = "/install-widget-guide", args = "", desc = "Install Pi TUI widget instructions" },
   { cmd = "/terminal",       args = "",       desc = "Pi Roam PTY terminal",            aliases = { "/term" } },
   { cmd = "/shell",          args = "",       desc = "Local shell in folder" },
   { cmd = "/files",          args = "",       desc = "Rex File Browser" },
@@ -810,6 +812,57 @@ local function execute_add_pane(block, item)
         end)
       end
     end)
+  elseif item.id == "open_rex_widget" and item.thing then
+    local th = item.thing
+    local ws = (th.from and th.from ~= "" and th.from) or block.state.session or ""
+    local ttl = th.widgetTitle or th.name or "TUI Widget"
+    local _, err = ui.open_split(block.id, "com.enkelm.piroam.widget", ttl, {
+      workspace = ws,
+      thing = th.thing,
+      title = ttl,
+      session = block.state.session,
+      conversation = tostring(block.state.conversation or "1"),
+    }, { direction = "horizontal", side = "after", ratio = 0.55 })
+    if err then set_toast(block, tostring(err), true) end
+  elseif item.id == "create_demo_widget" then
+    if not block.state.session or block.state.session == "" then
+      set_toast(block, "Demo widget requires an active Chat session", true)
+      return
+    end
+    local sess_id = block.state.session
+    local conv_id = tostring(block.state.conversation or "1")
+    set_toast(block, "Creating demo TUI widget…")
+    bridge.request("create_demo_rex_widget", { workspace = sess_id }, function(ok, res)
+      if not ok or type(res) ~= "table" or not res.thing then
+        set_toast(block, "Could not create demo widget: " .. tostring(res), true)
+        return
+      end
+      local ttl = res.name or "Rex Controls Demo"
+      block:after(0, function()
+        local _, err = ui.open_split(block.id, "com.enkelm.piroam.widget", ttl, {
+          workspace = res.workspace or sess_id,
+          thing = res.thing,
+          title = ttl,
+          session = sess_id,
+          conversation = conv_id,
+        }, { direction = "horizontal", side = "after", ratio = 0.55 })
+        if err then
+          set_toast(block, tostring(err), true)
+        else
+          set_toast(block, "Opened " .. ttl)
+        end
+      end)
+    end)
+  elseif item.id == "install_widget_guide" then
+    set_toast(block, "Installing Pi widget guide…")
+    bridge.request("install_rex_widget_guide", {}, function(ok, res)
+      if not ok then
+        set_toast(block, "Guide install failed: " .. tostring(res), true)
+        return
+      end
+      local verb = (type(res) == "table" and res.created == false) and "Updated" or "Installed"
+      set_toast(block, verb .. " 'Rex Native Widgets & Browser Guide'")
+    end)
   elseif item.id == "open_thing" and item.thing then
     ui.open_split(block.id, "com.enkelm.piroam.main", item.thing.name or "Thing", {
       mode = "thing",
@@ -990,6 +1043,21 @@ local function run_slash_command(block, text)
     block:redraw()
     execute_add_pane(block, { id = "browser_signin" })
     return true
+  elseif cl == "/demo-widget" then
+    block.cache.composer.text = ""
+    if block.state.mode ~= "chat" then
+      set_toast(block, "/demo-widget works inside an active Chat session", true)
+      block:redraw()
+      return true
+    end
+    block:redraw()
+    execute_add_pane(block, { id = "create_demo_widget" })
+    return true
+  elseif cl == "/install-widget-guide" then
+    block.cache.composer.text = ""
+    block:redraw()
+    execute_add_pane(block, { id = "install_widget_guide" })
+    return true
   elseif cl == "/compact" then
     if block.state.mode ~= "chat" then
       set_toast(block, "/compact works inside an active Chat session", true)
@@ -1083,6 +1151,16 @@ local function session_web_things(data)
   local out = {}
   for _, th in ipairs((data and data.things) or {}) do
     if type(th) == "table" and ui.is_web_thing_kind(th.kind) and not th.hidden and th.thing then
+      out[#out + 1] = th
+    end
+  end
+  return out
+end
+
+local function session_rex_widgets(data)
+  local out = {}
+  for _, th in ipairs((data and data.things) or {}) do
+    if type(th) == "table" and th.kind == "pi.markdown-documents.document" and th.isRexWidget == true and not th.hidden and th.thing then
       out[#out + 1] = th
     end
   end
@@ -1362,8 +1440,8 @@ local function draw_slash_popup(block, popup_area, matches)
     block.cache.slash_list = inner:list{
       items = litems,
       columns = {
-        { width = 16 },
-        { width = 8 },
+        { width = 22 },
+        { width = 7 },
         { width = "auto" },
       },
       selected = block.cache.slash_sel or 1,
@@ -1483,6 +1561,22 @@ local function draw_composer_dock(block, area, opts, start_y)
       local tw = rex.text.width(t_full)
       block.cache.hit.running_term = { y = cur_y, x1 = col_x0 + lx, x2 = col_x0 + lx + tw - 1, terminal = opts.running_term.terminal }
       lx = lx + tw + 2
+    end
+    local rwidgets = opts.rex_widgets or {}
+    if #rwidgets > 0 then
+      local chip_lbl
+      if #rwidgets == 1 then
+        local rw = rwidgets[1]
+        local nm = tostring(rw.widgetTitle or rw.name or "Widget")
+        if #nm > 18 then nm = nm:sub(1, 17) .. "…" end
+        chip_lbl = "⊞ " .. nm
+      else
+        chip_lbl = "⊞ TUI (" .. tostring(#rwidgets) .. ")"
+      end
+      dock_row:print(lx, 1, st.ok_bold(chip_lbl))
+      local rww = rex.text.width(chip_lbl)
+      block.cache.hit.rex_widgets = { y = cur_y, x1 = col_x0 + lx, x2 = col_x0 + lx + rww - 1, things = rwidgets }
+      lx = lx + rww + 2
     end
     local wthings = opts.web_things or {}
     if #wthings > 0 then
@@ -1851,6 +1945,7 @@ local function draw_chat(block, frame)
     location_label = loc_lbl,
     figures = data.figures,
     running_term = first_running_terminal(data),
+    rex_widgets = session_rex_widgets(data),
     web_things = session_web_things(data),
     subagent_count = #(data.subagents or {}),
     elevation_count = #(data.elevations or {}),
@@ -2125,6 +2220,15 @@ function M.register()
         if mode == "chat" or mode == "start" then
           if in_rect(x, y, hit.running_term) and mode == "chat" then
             execute_add_pane(block, { id = "attach_term", terminal = hit.running_term.terminal })
+            return
+          end
+          if in_rect(x, y, hit.rex_widgets) and mode == "chat" then
+            local rws = hit.rex_widgets.things or {}
+            if #rws == 1 then
+              execute_add_pane(block, { id = "open_rex_widget", thing = rws[1] })
+            elseif #rws > 1 then
+              open_native_modal(block, "add_pane")
+            end
             return
           end
           if in_rect(x, y, hit.web_things) and mode == "chat" then

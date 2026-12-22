@@ -8,6 +8,7 @@ local modal = require("rex-pi-roam.lib.modal")
 local changes = require("rex-pi-roam.lib.changes")
 local info = require("rex-pi-roam.lib.info")
 local thing = require("rex-pi-roam.lib.thing")
+local widget = require("rex-pi-roam.lib.widget")
 
 bridge.start_supervisor()
 
@@ -17,3 +18,4 @@ modal.register()
 changes.register()
 info.register()
 thing.register()
+widget.register()

@@ -171,6 +171,7 @@ local function build_rail_rows(block)
     if things_mode == "content" or things_mode == "all" then
       for _, th in ipairs(things) do
         if ui.is_content_kind(th.kind) and not th.hidden and matches(th.name) then
+          local is_rw = (th.isRexWidget == true)
           rows[#rows + 1] = {
             kind = "thing",
             workspace = concrete_ws,
@@ -178,9 +179,9 @@ local function build_rail_rows(block)
             thing_kind = th.kind,
             name = th.name or "(doc)",
             raw = th,
-            label = indent .. "≡ " .. (th.name or "(doc)"),
-            end_text = ui.kind_badge(th.kind),
-            end_style = ui.kind_style(th.kind),
+            label = indent .. (is_rw and "⊞ " or "≡ ") .. (th.name or "(doc)"),
+            end_text = is_rw and "TUI" or ui.kind_badge(th.kind),
+            end_style = is_rw and ui.styles.ok_bold or ui.kind_style(th.kind),
           }
         end
       end
