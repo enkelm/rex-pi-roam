@@ -263,8 +263,9 @@ function M.new(ctx)
       or nil
     local mention_cands = at_info and build_mention_candidates(block, at_info.query) or nil
     local pop_h = slash_matches and slash_popup_height(slash_matches) or mention_popup_height(at_info, mention_cands)
-    local col = ui.center_column(mid, 76)
-    local col_x0 = mid.width > 76 and math.floor((mid.width - 76) / 2) or 0
+    local cw = math.min(112, ui.chat_column_width(mid.width))
+    local col = ui.center_column(mid, cw)
+    local col_x0 = mid.width > cw and math.floor((mid.width - cw) / 2) or 0
     local needed_h = 12 + (has_multiline and 1 or 0) + pop_h
     local pad_top = math.max(1, math.floor((col.height - needed_h) / 2))
     local _, center = col:cut_top(pad_top)
@@ -345,6 +346,8 @@ function M.new(ctx)
     local comp_start_y = 2 + pad_top + 6 + 1
     local sm = block.cache.start_model
     draw_composer_dock(block, comp_area, {
+      col_width = cw,
+      base_x0 = col_x0,
       show_dock = false,
       no_model = false,
       slash_matches = slash_matches,
@@ -388,8 +391,9 @@ function M.new(ctx)
     ui.hline(top:row(2), 1, is_focused and st.border_focus or st.divider)
 
     local mid, hints_row = body:cut_bottom(1)
-    local col = ui.center_column(mid, 84)
-    local col_x0 = mid.width > 84 and math.floor((mid.width - 84) / 2) or 0
+    local cw = math.min(120, ui.chat_column_width(mid.width))
+    local col = ui.center_column(mid, cw)
+    local col_x0 = mid.width > cw and math.floor((mid.width - cw) / 2) or 0
     col:print(2, 2, st.h1("Welcome, " .. me_name))
     col:print(2, 3, st.dim("Craft anything, with anyone, anywhere — natively inside Rex."))
 

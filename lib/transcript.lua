@@ -287,7 +287,12 @@ function M.render_bubble(opts)
   local st = ui.styles
   local cw = math.max(28, math.floor(opts.col_width or 76))
   local right_align = opts.right_align == true
-  local max_box_w = right_align and math.max(28, math.floor(cw * 0.78)) or math.max(28, math.floor(cw * 0.85))
+  local max_box_w
+  if right_align then
+    max_box_w = math.min(84, math.max(36, math.floor(cw * 0.65)))
+  else
+    max_box_w = math.min(96, math.max(36, math.floor(cw * 0.75)))
+  end
   max_box_w = math.min(max_box_w, cw - 1)
   local inner_max = math.max(16, max_box_w - 4)
 
@@ -382,8 +387,8 @@ function M.render_markdown(text, col_width)
 
   local in_code = false
   local code_w = math.max(18, cw - 3)
-  local box_w = math.min(cw - 2, 68)
-  local rule_w = math.min(cw - 2, 60)
+  local box_w = math.min(cw - 2, 112)
+  local rule_w = math.min(cw - 2, 96)
 
   local start = 1
   while true do
@@ -627,7 +632,7 @@ function M.build_chat_lines(opts)
   local entries = opts.entries or {}
   local optimistic = opts.optimistic
   local detail_level = opts.detail_level or 2
-  local col_width = math.max(32, math.min(90, (opts.col_width or 76) - 2))
+  local col_width = math.max(32, math.min(144, (opts.col_width or 76) - 2))
 
   if not data and not optimistic then return {} end
   data = data or {}
@@ -1239,6 +1244,15 @@ function M.new(opts)
   }, View)
 end
 
+function View:set_width(w)
+  local nw = math.max(0, math.floor(tonumber(w) or 0))
+  if self.last_width ~= nw then
+    self.last_width = nw
+    return true
+  end
+  return false
+end
+
 function View:max_offset()
   return math.max(0, #self.lines - math.max(1, self.visible_height))
 end
@@ -1338,6 +1352,7 @@ function View:draw(frame)
   if h <= 0 or w <= 0 then return end
 
   self.visible_height = h
+  self.last_width = w
   local total = #self.lines
   local max_off = math.max(0, total - h)
   if self.follow_tail then

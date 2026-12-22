@@ -637,7 +637,6 @@ function M.register()
         local y = tonumber(ev.y) or 0
 
         if ui.is_right_click(ev) then
-          local rel_y = y / math.max(1, block.cache.frame_h or 30)
           if block.cache.last_list then
             local ok, idx = pcall(function() return block.cache.last_list:at(x, y) end)
             if ok and type(idx) == "number" and idx >= 1 then
@@ -645,20 +644,24 @@ function M.register()
               if r and (r.kind == "session" or r.kind == "project" or r.kind == "thing" or r.kind == "archived") then
                 block.cache.selected = idx
                 block:redraw()
+                local extra = { row = r }
+                local mcols, mrows = modal.menu_size("rail_menu", extra)
                 hub.open_float(block.id, {
                   kind = "rail_menu",
                   label = "⋯ " .. tostring(r.name or "Actions"),
-                  extra = { row = r },
-                }, ui.context_menu_bounds("rail", rel_y, 0.36, 0.46))
+                  extra = extra,
+                }, ui.cursor_menu_bounds(block, ev, mcols, mrows))
                 return
               end
             end
           end
+          local extra = { rail_global = true }
+          local mcols, mrows = modal.menu_size("rail_menu", extra)
           hub.open_float(block.id, {
             kind = "rail_menu",
             label = "⋯ Pi Roam",
-            extra = { rail_global = true },
-          }, ui.context_menu_bounds("rail", rel_y, 0.36, 0.46))
+            extra = extra,
+          }, ui.cursor_menu_bounds(block, ev, mcols, mrows))
           return
         end
 
@@ -826,11 +829,15 @@ function M.register()
       elseif ch == "X" then
         open_float_or_nav(block, "plugins")
       elseif ch == "." and r and (r.kind == "session" or r.kind == "project" or r.kind == "thing" or r.kind == "archived") then
+        local extra = { row = r }
+        local mcols, mrows = modal.menu_size("rail_menu", extra)
+        local fh = math.max(6, block.cache.frame_h or 30)
+        local sel_y = math.max(3, math.min(fh - 3, 2 + (block.cache.selected or 1)))
         hub.open_float(block.id, {
           kind = "rail_menu",
           label = "⋯ " .. tostring(r.name or "Actions"),
-          extra = { row = r },
-        }, modal.BOUNDS.rail_menu)
+          extra = extra,
+        }, ui.cursor_menu_bounds(block, { x = 4, y = sel_y }, mcols, mrows))
       elseif ch == "L" then
         cycle_things_mode(block)
       elseif ch == "p" and r and r.kind == "session" then

@@ -23,8 +23,8 @@ M.BOUNDS = {
   steps      = { 0.14, 0.10, 0.72, 0.78 },
   location   = { 0.22, 0.18, 0.56, 0.58 },
   project    = { 0.24, 0.18, 0.52, 0.56 },
-  rail_menu    = { 0.25, 0.20, 0.50, 0.54 },
-  context_menu = { 0.32, 0.22, 0.36, 0.48 },
+  rail_menu    = { 0.25, 0.20, 0.22, 0.30 },
+  context_menu = { 0.32, 0.22, 0.22, 0.30 },
   plugins      = { 0.16, 0.12, 0.68, 0.72 },
   text_popup   = { 0.18, 0.14, 0.64, 0.70 },
   share        = { 0.22, 0.16, 0.56, 0.60 },
@@ -46,6 +46,8 @@ M.LABELS = {
   text_popup   = "Summary",
   share        = "Share & Presence",
 }
+
+M.menu_size = pickers.menu_size
 
 local function set_toast(block, msg, is_err)
   block.cache.toast = msg

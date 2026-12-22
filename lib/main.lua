@@ -556,7 +556,7 @@ local function refresh_transcript(block, force_bottom)
     entries = combined_entries(block, data),
     optimistic = block.cache.optimistic,
     detail_level = block.state.detail_level or 2,
-    col_width = block.cache.last_width or 76,
+    col_width = block.cache.last_transcript_w or block.cache.last_width or ui.chat_column_width(block.cache.frame_w or 80),
     loading_earlier = block.cache.loading_earlier == true,
     has_earlier = has_earlier_entries(block, data),
     spinner_idx = block.cache.spinner_idx or 1,
@@ -1556,8 +1556,9 @@ end
 
 local function draw_composer_dock(block, area, opts, start_y)
   local st = ui.styles
-  local col = ui.center_column(area, 76)
-  local col_x0 = area.width > 76 and math.floor((area.width - 76) / 2) or 0
+  local cw = opts.col_width or ui.chat_column_width(area.width)
+  local col = ui.center_column(area, cw)
+  local col_x0 = (opts.base_x0 or 0) + (area.width > cw and math.floor((area.width - cw) / 2) or 0)
   local has_warning = opts.no_model == true
   local slash_matches = opts.slash_matches
   local at_info = opts.at_info
@@ -1922,18 +1923,21 @@ local function draw_chat(block, frame)
   local comp_area
   mid, comp_area = mid:cut_bottom(math.min(composer_h, math.max(6, mid.height - 2)))
 
-  -- Centered rich styled transcript column
-  local tcol = ui.center_column(mid, 92)
-  local tcol_x0 = mid.width > 92 and math.floor((mid.width - 92) / 2) or 0
+  -- Centered responsive rich styled transcript column (matches composer width)
+  local cw = ui.chat_column_width(mid.width)
+  local tcol = ui.center_column(mid, cw)
+  local tcol_x0 = mid.width > cw and math.floor((mid.width - cw) / 2) or 0
   block.cache.hit.transcript_area = {
     y1 = 3,
     y2 = 2 + mid.height,
     x1 = tcol_x0 + 1,
     x2 = tcol_x0 + tcol.width,
   }
-  if block.cache.last_width ~= tcol.width then
+  if block.cache.last_transcript_w ~= tcol.width or block.cache.last_width ~= tcol.width then
+    block.cache.last_transcript_w = tcol.width
     block.cache.last_width = tcol.width
-    if data.entries or block.cache.optimistic then
+    block.cache.transcript:set_width(tcol.width)
+    if block.cache.session_data or block.cache.optimistic then
       refresh_transcript(block, false)
     end
   end
@@ -1948,7 +1952,8 @@ local function draw_chat(block, frame)
       loc_lbl = "This device"
     else
       local base = f:match("([^/]+)$") or ui.short_path(f)
-      if #base > 18 then base = "…" .. base:sub(-17) end
+      local max_loc = cw >= 108 and 28 or 18
+      if #base > max_loc then base = "…" .. base:sub(-(max_loc - 1)) end
       loc_lbl = base
     end
   end
@@ -1964,6 +1969,7 @@ local function draw_chat(block, frame)
   end
 
   draw_composer_dock(block, comp_area, {
+    col_width = cw,
     no_model = no_model,
     busy = (data.live and data.live.busy == true) or block.cache.optimistic ~= nil,
     model_name = data.model and data.model.model or nil,
@@ -2206,6 +2212,9 @@ function M.register()
       bridge.off_status("main:" .. block.id)
     end,
     on = {
+      resize = function(block)
+        block:redraw()
+      end,
       focus = function(block, ev)
         ui.handle_focus(block, ev)
         if block.cache.focused == true then
@@ -2250,8 +2259,6 @@ function M.register()
         if ui.is_right_click(ev) then
           local x = tonumber(ev.x) or 0
           local y = tonumber(ev.y) or 0
-          local rel_x = x / math.max(1, block.cache.frame_w or 80)
-          local rel_y = y / math.max(1, block.cache.frame_h or 30)
           if mode == "chat" then
             local hit = block.cache.hit or {}
             local thit = nil
@@ -2259,17 +2266,21 @@ function M.register()
               local rel_ty = y - hit.transcript_area.y1 + 1
               thit = block.cache.transcript:hit_at(rel_ty)
             end
+            local extra = { mode = "chat", transcript_hit = thit }
+            local mcols, mrows = modal.menu_size("context_menu", extra)
             hub.open_float(block.id, {
               kind = "context_menu",
               label = "⋯ Chat",
-              extra = { mode = "chat", transcript_hit = thit },
-            }, ui.context_menu_bounds("main", rel_y, 0.36, 0.50, rel_x))
+              extra = extra,
+            }, ui.cursor_menu_bounds(block, ev, mcols, mrows))
           elseif mode == "start" then
+            local extra = { mode = "start" }
+            local mcols, mrows = modal.menu_size("context_menu", extra)
             hub.open_float(block.id, {
               kind = "context_menu",
               label = "⋯ New Session",
-              extra = { mode = "start" },
-            }, ui.context_menu_bounds("main", rel_y, 0.36, 0.44, rel_x))
+              extra = extra,
+            }, ui.cursor_menu_bounds(block, ev, mcols, mrows))
           end
           return
         end

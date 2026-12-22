@@ -5,6 +5,7 @@
 
 local bridge = require("rex-pi-roam.lib.bridge")
 local hub = require("rex-pi-roam.lib.hub")
+local modal = require("rex-pi-roam.lib.modal")
 local ui = require("rex-pi-roam.lib.ui")
 
 local M = {}
@@ -961,28 +962,26 @@ function M.register()
         end
 
         if ui.is_right_click(ev) then
-          local x = tonumber(ev.x) or 0
-          local y = tonumber(ev.y) or 0
-          local rel_x = x / math.max(1, block.cache.frame_w or 80)
-          local rel_y = y / math.max(1, block.cache.frame_h or 30)
+          local extra = {
+            mode = "widget",
+            block_id = block.id,
+            workspace = block.state.workspace,
+            thing = block.state.thing,
+            title = block.state.title,
+            source_block = block,
+            actions = {
+              send = function() notify_pi_now(block) end,
+              edit_nvim = function() open_nvim_split(block) end,
+              open_raw = function() open_raw_thing_split(block) end,
+              close = function() block:close() end,
+            },
+          }
+          local mcols, mrows = modal.menu_size("context_menu", extra)
           hub.open_float(block.id, {
             kind = "context_menu",
             label = "⊞ " .. tostring(block.state.title or "TUI Widget"),
-            extra = {
-              mode = "widget",
-              block_id = block.id,
-              workspace = block.state.workspace,
-              thing = block.state.thing,
-              title = block.state.title,
-              source_block = block,
-              actions = {
-                send = function() notify_pi_now(block) end,
-                edit_nvim = function() open_nvim_split(block) end,
-                open_raw = function() open_raw_thing_split(block) end,
-                close = function() block:close() end,
-              },
-            },
-          }, ui.context_menu_bounds("main", rel_y, 0.34, 0.36, rel_x))
+            extra = extra,
+          }, ui.cursor_menu_bounds(block, ev, mcols, mrows))
           return
         end
 

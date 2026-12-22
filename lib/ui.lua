@@ -127,22 +127,145 @@ local function clamp_num(v, lo, hi)
   return v
 end
 
+local attached_sessions = {}
+
+-- Compute exact normalized window rectangle { x, y, w, h } in [0, 1] for a block
+-- by querying `session.view` (attaching once via `session.attach` if needed; never inside pcall!).
+function M.block_window_rect(block_id)
+  local fallback = { x = 0, y = 0, w = 1, h = 1 }
+  if not block_id or block_id == "" then return fallback end
+
+  local target = M.resolve_block(block_id)
+  if not target or not target.session_id then return fallback end
+
+  local sid = target.session_id
+  local view
+  if attached_sessions[sid] then
+    view = rex.call("session.view", { session_id = sid })
+  end
+  if type(view) ~= "table" or type(view.windows) ~= "table" then
+    local attached = rex.call("session.attach", { session_id = sid })
+    if type(attached) == "table" and type(attached.view) == "table" then
+      attached_sessions[sid] = true
+      view = attached.view
+    end
+  end
+  if type(view) ~= "table" or type(view.windows) ~= "table" then return fallback end
+
+  local target_bid = target.block_id or block_id
+  local target_wid = target.window_id
+
+  local function walk(node)
+    if type(node) ~= "table" then return nil end
+    if node.block_id == target_bid and type(node.rect) == "table" then
+      local r = node.rect
+      local rx = tonumber(r[1] ~= nil and r[1] or r.x)
+      local ry = tonumber(r[2] ~= nil and r[2] or r.y)
+      local rw = tonumber(r[3] ~= nil and r[3] or r.w)
+      local rh = tonumber(r[4] ~= nil and r[4] or r.h)
+      if rx and ry and rw and rh then
+        return { x = rx, y = ry, w = rw, h = rh }
+      end
+    end
+    if type(node.split) == "table" then
+      local found = walk(node.split.before)
+      if found then return found end
+      found = walk(node.split.after)
+      if found then return found end
+    end
+    if type(node.before) == "table" then
+      local found = walk(node.before)
+      if found then return found end
+    end
+    if type(node.after) == "table" then
+      local found = walk(node.after)
+      if found then return found end
+    end
+    return nil
+  end
+
+  local function search_windows(only_wid)
+    for _, win in ipairs(view.windows) do
+      local wid = win and (win.window_id or win.id)
+      if not only_wid or not wid or wid == only_wid then
+        for _, layer in ipairs((win and win.layers) or {}) do
+          local found = walk(layer and layer.layout)
+          if found then return found end
+        end
+      end
+    end
+    return nil
+  end
+
+  if target_wid and target_wid ~= "" then
+    local found = search_windows(target_wid)
+    if found then return found end
+  end
+  return search_windows(nil) or fallback
+end
+
+-- Compute compact normalized floating menu bounds { x, y, w, h } anchored right at
+-- the mouse pointer (ev.x, ev.y) in `block`, with smart edge flipping.
+function M.cursor_menu_bounds(block, ev, menu_cols, menu_rows)
+  local rect = M.block_window_rect(block and block.id)
+  local fw = math.max(1, (block and block.cache and tonumber(block.cache.frame_w)) or 80)
+  local fh = math.max(1, (block and block.cache and tonumber(block.cache.frame_h)) or 30)
+
+  local total_cols = fw / math.max(0.05, rect.w)
+  local total_rows = fh / math.max(0.05, rect.h)
+
+  local cx = math.max(1, math.min(fw, tonumber(ev and ev.x) or 1))
+  local cy = math.max(1, math.min(fh, tonumber(ev and ev.y) or 1))
+  local win_x = rect.x + ((cx - 1) / fw) * rect.w
+  local win_y = rect.y + ((cy - 1) / fh) * rect.h
+
+  local cols = tonumber(menu_cols) or 30
+  local rows = tonumber(menu_rows) or 10
+  local bw = clamp_num(cols / total_cols, 0.11, 0.36)
+  local bh = clamp_num(rows / total_rows, 0.10, 0.44)
+
+  local x
+  if win_x + bw <= 0.99 then
+    x = clamp_num(win_x, 0.01, math.max(0.01, 0.99 - bw))
+  else
+    x = clamp_num(win_x - bw, 0.01, math.max(0.01, 0.99 - bw))
+  end
+
+  local y
+  if win_y + bh <= 0.97 then
+    y = clamp_num(win_y, 0.02, math.max(0.02, 0.97 - bh))
+  else
+    y = clamp_num(win_y - bh, 0.02, math.max(0.02, 0.97 - bh))
+  end
+
+  return { x = x, y = y, w = bw, h = bh }
+end
+
+-- Responsive Chat & Composer column width for a given pane width.
+function M.chat_column_width(frame_w)
+  local w = math.max(1, math.floor(tonumber(frame_w) or 80))
+  if w <= 104 then
+    return math.max(36, w - 4)
+  end
+  return math.min(144, math.max(96, math.floor(w * 0.80)))
+end
+
 -- Compute clamped normalized floating layer bounds { x, y, w, h } in [0.04, 0.96]
--- anchored near a right-click position in Rail or Main.
+-- anchored near a right-click position in Rail or Main (fallback wrapper).
 function M.context_menu_bounds(anchor_side, rel_y_frac, w, h, rel_x_frac)
   local is_rail = (anchor_side == "rail")
-  local bw = clamp_num(tonumber(w) or 0.34, 0.20, 0.88)
-  local bh = clamp_num(tonumber(h) or (is_rail and 0.44 or 0.48), 0.16, 0.88)
+  local bw = clamp_num(tonumber(w) or 0.24, 0.11, 0.88)
+  local bh = clamp_num(tonumber(h) or (is_rail and 0.32 or 0.36), 0.10, 0.88)
   local ry = clamp_num(tonumber(rel_y_frac) or 0.25, 0.0, 1.0)
   local rx = clamp_num(tonumber(rel_x_frac) or 0.30, 0.0, 1.0)
 
   local x
   if is_rail then
-    x = clamp_num(0.25, 0.04, math.max(0.04, 0.95 - bw))
+    x = clamp_num(0.25, 0.01, math.max(0.01, 0.99 - bw))
   else
-    x = clamp_num(0.25 + rx * 0.72, 0.04, math.max(0.04, 0.95 - bw))
+    x = clamp_num(0.25 + rx * 0.72, 0.01, math.max(0.01, 0.99 - bw))
   end
-  local y = clamp_num(ry, 0.04, math.max(0.04, 0.92 - bh))
+  local y = clamp_num(ry, 0.02, math.max(0.02, 0.97 - bh))
   return { x = x, y = y, w = bw, h = bh }
 end
 
