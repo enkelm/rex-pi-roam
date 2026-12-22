@@ -13,29 +13,33 @@ local M = {}
 local THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh", "max" }
 
 M.BOUNDS = {
-  model     = { 0.20, 0.14, 0.60, 0.68 },
-  add_pane  = { 0.25, 0.20, 0.50, 0.54 },
-  search    = { 0.17, 0.12, 0.66, 0.70 },
-  figures   = { 0.26, 0.22, 0.48, 0.50 },
-  subagents = { 0.24, 0.22, 0.52, 0.50 },
-  inbox     = { 0.19, 0.14, 0.62, 0.66 },
-  steps     = { 0.14, 0.10, 0.72, 0.78 },
-  location  = { 0.22, 0.18, 0.56, 0.58 },
-  rail_menu = { 0.28, 0.22, 0.44, 0.48 },
-  plugins   = { 0.16, 0.12, 0.68, 0.72 },
+  model      = { 0.20, 0.14, 0.60, 0.68 },
+  add_pane   = { 0.25, 0.20, 0.50, 0.54 },
+  search     = { 0.17, 0.12, 0.66, 0.70 },
+  figures    = { 0.26, 0.22, 0.48, 0.50 },
+  subagents  = { 0.24, 0.22, 0.52, 0.50 },
+  inbox      = { 0.19, 0.14, 0.62, 0.66 },
+  steps      = { 0.14, 0.10, 0.72, 0.78 },
+  location   = { 0.22, 0.18, 0.56, 0.58 },
+  rail_menu  = { 0.28, 0.22, 0.44, 0.48 },
+  plugins    = { 0.16, 0.12, 0.68, 0.72 },
+  text_popup = { 0.18, 0.14, 0.64, 0.70 },
+  share      = { 0.22, 0.16, 0.56, 0.60 },
 }
 
 M.LABELS = {
-  model     = "Choose Model",
-  add_pane  = "+ Add Pane",
-  search    = "Search Pi Roam",
-  figures   = "Context & Cost",
-  subagents = "Subagents",
-  inbox     = "Inbox",
-  steps     = "Steps Inspector",
-  location  = "Working Folder & Machine",
-  rail_menu = "Actions",
-  plugins   = "Plugins",
+  model      = "Choose Model",
+  add_pane   = "+ Add Pane",
+  search     = "Search Pi Roam",
+  figures    = "Context & Cost",
+  subagents  = "Subagents",
+  inbox      = "Inbox",
+  steps      = "Steps Inspector",
+  location   = "Working Folder & Machine",
+  rail_menu  = "Actions",
+  plugins    = "Plugins",
+  text_popup = "Summary",
+  share      = "Share & Presence",
 }
 
 local function set_toast(block, msg, is_err)
@@ -1159,6 +1163,15 @@ local function move_sel(block, delta)
   elseif kind == "inbox" then
     local reqs = (hub.rail_data and hub.rail_data.inbox) or bridge.inbox or {}
     count = #reqs
+  elseif kind == "share" then
+    local sdata = source_session_data(block) or {}
+    count = #(sdata.elevations or {})
+  elseif kind == "text_popup" then
+    if block.cache.popup_view then
+      block.cache.popup_view:scroll_by(delta)
+      block:redraw()
+    end
+    return
   end
   if count <= 0 then return end
   block.cache.sel = math.max(1, math.min(count, (block.cache.sel or 1) + delta))
@@ -1896,6 +1909,187 @@ local function draw_plugins(block, frame)
   }
 end
 
+local function draw_text_popup(block, frame)
+  local st = ui.styles
+  local extra = block.cache.extra or {}
+  local title = tostring(extra.title or "Summary")
+  local body = tostring(extra.body or "")
+  if body == "" then
+    body = "(No summary text recorded.)"
+  end
+
+  local top, rest = frame:cut_top(2)
+  top:row(1):print(2, 1, st.accent("≡ " .. title))
+  top:row(1):print_right(1, st.dim("Esc to close "))
+  ui.hline(top:row(2), 1, st.border_focus)
+
+  local mid, foot = rest:cut_bottom(1)
+  local toast_row
+  if block.cache.toast then mid, toast_row = mid:cut_bottom(1) end
+
+  local key = tostring(mid.width) .. ":" .. tostring(#body)
+  if block.cache.popup_last_key ~= key then
+    block.cache.popup_last_key = key
+    local lines = transcript.render_markdown(body, math.max(24, mid.width - 2))
+    block.cache.popup_view:set_lines(lines, false)
+    block.cache.popup_view:scroll_top()
+  end
+  block.cache.popup_view:draw(mid)
+
+  if toast_row then toast_row:print(2, 1, (block.cache.toast_err and st.err or st.ok)(block.cache.toast)) end
+  foot:hints{
+    { key = "j/k", label = "scroll" },
+    { key = "y", label = "copy" },
+    { key = "Esc/q", label = "close" },
+  }
+end
+
+local function load_share_data(block)
+  local sstate = source_state(block)
+  local ws = (block.cache.extra and block.cache.extra.workspace) or sstate.session or ""
+  block.cache.share_loading = true
+  block:redraw()
+  bridge.request("share_list", { workspace = ws, thing = "" }, function(ok, res)
+    block.cache.share_loading = false
+    if ok and type(res) == "table" then
+      block.cache.share_rows = res.rows or {}
+      block.cache.share_here = res.here
+    else
+      set_toast(block, "Could not load access list: " .. tostring(res), true)
+    end
+    block:redraw()
+  end)
+end
+
+local function format_until_remaining(epoch_ms)
+  if type(epoch_ms) ~= "number" or epoch_ms <= 0 then return "" end
+  local rem = math.floor(epoch_ms / 1000) - os.time()
+  if rem <= 0 then return "expiring" end
+  if rem < 60 then return tostring(rem) .. "s left" end
+  if rem < 3600 then return tostring(math.floor(rem / 60)) .. "m left" end
+  return tostring(math.floor(rem / 3600)) .. "h left"
+end
+
+local function draw_share(block, frame)
+  local st = ui.styles
+  local sdata = source_session_data(block) or {}
+  local presence = sdata.presence or {}
+  local elevations = sdata.elevations or {}
+  local share_rows = block.cache.share_rows or {}
+
+  local top, rest = frame:cut_top(2)
+  top:row(1):print(2, 1, st.accent("👥 Share, Presence & Elevations"))
+  top:row(1):print_right(1, st.dim("Esc to close "))
+  ui.hline(top:row(2), 1, st.border_focus)
+
+  local mid, foot = rest:cut_bottom(1)
+  local toast_row
+  if block.cache.toast then mid, toast_row = mid:cut_bottom(1) end
+
+  -- 1. Who is here
+  local here_h = 3
+  local here_area, after_here = mid:cut_top(here_h)
+  local p_list = (type(block.cache.share_here) == "table" and #block.cache.share_here > 0)
+    and block.cache.share_here
+    or (presence.first or {})
+  local p_count = math.max(tonumber(presence.count) or 0, #p_list)
+  here_area:print(2, 1, st.h3("Who is here (" .. tostring(p_count) .. ")"))
+  if #p_list == 0 then
+    here_area:print(4, 2, st.dim(p_count > 0 and (tostring(p_count) .. " active") or "Just you"))
+  else
+    local names = {}
+    for _, p in ipairs(p_list) do
+      if p and p.name and p.name ~= "" then names[#names + 1] = p.name end
+    end
+    local more = p_count > #names and (" +" .. tostring(p_count - #names) .. " more") or ""
+    ui.print_spans(here_area, 4, 2, {
+      { text = "● ", style = st.ok },
+      { text = table.concat(names, ", "), style = st.plain },
+      { text = more, style = st.dim },
+    }, here_area.width - 1)
+  end
+
+  -- 2. Active Admin Elevations
+  local elev_h = (#elevations > 0) and math.min(6, #elevations + 3) or 3
+  local elev_area, roles_area = after_here:cut_top(elev_h)
+  elev_area:print(2, 1, (#elevations > 0 and st.warn_bold or st.h3)("⚡ Active Admin Elevations (" .. tostring(#elevations) .. ")"))
+  block.cache.items = elevations
+  if #elevations == 0 then
+    elev_area:print(4, 2, st.dim("None — agent has standard workspace permissions."))
+    block.cache.list = nil
+  else
+    if (block.cache.sel or 1) > #elevations then block.cache.sel = math.max(1, #elevations) end
+    local _, elev_list_area = elev_area:cut_top(1)
+    local eitems = {}
+    for _, ev in ipairs(elevations) do
+      local place = (ev.place and ev.place ~= "" and ev.place) or tostring(ev.at or "workspace")
+      local rem = format_until_remaining(ev.until_ms or ev["until"])
+      eitems[#eitems + 1] = {
+        st.warn_bold("⚡"),
+        st.bold(place),
+        st.dim("by " .. tostring(ev.by or "—")),
+        st.warn(rem),
+        ev.takeBack and st.err("[t] revoke") or st.dim(""),
+      }
+    end
+    block.cache.list = elev_list_area:list{
+      items = eitems,
+      columns = {
+        { width = 3 },
+        { width = "auto" },
+        { width = 14 },
+        { width = 10 },
+        { width = 11 },
+      },
+      selected = block.cache.sel or 1,
+    }
+  end
+
+  -- 3. Access / Roles
+  if roles_area.height >= 2 then
+    roles_area:print(2, 1, st.h3("Access & Roles (" .. tostring(#share_rows) .. ")"))
+    local _, rbody = roles_area:cut_top(1)
+    if block.cache.share_loading then
+      rbody:print(4, 1, st.warn("⠋ Loading access list…"))
+    elseif #share_rows == 0 then
+      rbody:print(4, 1, st.dim("No shared roles listed."))
+    else
+      local ritems = {}
+      for _, r in ipairs(share_rows) do
+        local nm = (r.name and r.name ~= "" and r.name) or tostring(r.partyKey or "Party")
+        local role = tostring(r.role or "—")
+        local role_st = (role == "admin" and st.warn_bold) or (role == "editor" and st.ok) or st.cyan
+        local origin = r.owner and "owner" or (r.rowHere and "here" or "inherited")
+        ritems[#ritems + 1] = {
+          st.plain("  " .. nm),
+          role_st(role),
+          st.dim(origin),
+        }
+      end
+      rbody:list{
+        items = ritems,
+        columns = {
+          { title = "Party", width = "auto" },
+          { title = "Role", width = 12 },
+          { title = "Scope", width = 12 },
+        },
+        selected = 0,
+      }
+    end
+  end
+
+  if toast_row then toast_row:print(2, 1, (block.cache.toast_err and st.err or st.ok)(block.cache.toast)) end
+  local h = {
+    { key = "r", label = "refresh" },
+    { key = "Esc/q", label = "close" },
+  }
+  if #elevations > 0 then
+    table.insert(h, 1, { key = "t", label = "take back" })
+    table.insert(h, 1, { key = "j/k", label = "select" })
+  end
+  foot:hints(h)
+end
+
 function M.register()
   rex.block_type{
     name = "com.enkelm.piroam.modal",
@@ -1922,6 +2116,7 @@ function M.register()
       block.cache.move_mode = false
       block.cache.steps_focus = "list"
       block.cache.steps_view = transcript.new({ follow_tail = false })
+      block.cache.popup_view = transcript.new({ follow_tail = false })
 
       local lbl = spec.label or M.LABELS[block.cache.kind] or "Pi Roam"
       block:set_title(lbl)
@@ -1933,7 +2128,14 @@ function M.register()
         init_location_modal(block)
       elseif block.cache.kind == "steps" then
         local steps = build_steps_list(block)
-        if #steps > 0 then block.cache.sel = #steps end
+        local init_sel = tonumber(block.cache.extra and block.cache.extra.initial_sel)
+        if init_sel and #steps > 0 then
+          block.cache.sel = math.max(1, math.min(#steps, init_sel))
+        elseif #steps > 0 then
+          block.cache.sel = #steps
+        end
+      elseif block.cache.kind == "share" then
+        load_share_data(block)
       elseif block.cache.kind == "inbox" then
         bridge.on_inbox("modal:" .. block.id, function()
           block:redraw()
@@ -1985,10 +2187,11 @@ function M.register()
         local btn = ev.button
         local mkind = block.cache.kind
 
-        if mkind == "steps" and (kind == "scroll" or btn == "wheel_up" or btn == "wheel_down") then
+        if (mkind == "steps" or mkind == "text_popup") and (kind == "scroll" or btn == "wheel_up" or btn == "wheel_down") then
           local delta = tonumber(ev.delta) or (btn == "wheel_up" and -3 or (btn == "wheel_down" and 3 or 0))
-          if delta ~= 0 and block.cache.steps_view then
-            block.cache.steps_view:scroll_by(delta)
+          local target_view = (mkind == "text_popup") and block.cache.popup_view or block.cache.steps_view
+          if delta ~= 0 and target_view then
+            target_view:scroll_by(delta)
             block:redraw()
           end
           return
@@ -2148,6 +2351,46 @@ function M.register()
 
       if ch == "q" then
         close_self(block)
+        return
+      end
+
+      if mkind == "text_popup" then
+        if ch == "y" then
+          if block.cache.popup_view then
+            block:copy(block.cache.popup_view:plain_text())
+            set_toast(block, "Copied text")
+          end
+        elseif block.cache.popup_view and block.cache.popup_view:handle_key(ev) then
+          block:redraw()
+        end
+        return
+      end
+
+      if mkind == "share" then
+        local sdata = source_session_data(block) or {}
+        local elevs = sdata.elevations or {}
+        if ch == "j" or k == "down" then
+          move_sel(block, 1)
+        elseif ch == "k" or k == "up" then
+          move_sel(block, -1)
+        elseif ch == "r" then
+          load_share_data(block)
+        elseif ch == "t" then
+          local sel_ev = elevs[block.cache.sel or 1]
+          if not sel_ev then
+            set_toast(block, "No active elevation selected", true)
+          elseif sel_ev.takeBack == false then
+            set_toast(block, "You cannot revoke this elevation", true)
+          else
+            local sstate = source_state(block)
+            bridge.request("take_back_elevation", {
+              session = sstate.session,
+              targetWorkspace = sel_ev.at,
+            }, function(ok, err)
+              set_toast(block, ok and ("Revoked elevation for " .. tostring(sel_ev.place or sel_ev.at)) or ("Revoke failed: " .. tostring(err)), not ok)
+            end)
+          end
+        end
         return
       end
 
@@ -2318,6 +2561,8 @@ function M.register()
       elseif mkind == "location" then draw_location(block, frame)
       elseif mkind == "rail_menu" then draw_rail_menu(block, frame)
       elseif mkind == "plugins" then draw_plugins(block, frame)
+      elseif mkind == "text_popup" then draw_text_popup(block, frame)
+      elseif mkind == "share" then draw_share(block, frame)
       else draw_search(block, frame) end
     end,
   }

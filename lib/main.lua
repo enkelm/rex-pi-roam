@@ -22,6 +22,7 @@ local SLASH_COMMANDS = {
   { cmd = "/steps",    args = "",       desc = "Inspect tool steps" },
   { cmd = "/folder",   args = "",       desc = "Working folder & machine" },
   { cmd = "/plugins",  args = "",       desc = "Manage Pi Roam plugins" },
+  { cmd = "/share",    args = "",       desc = "Presence, elevations & roles" },
   { cmd = "/terminal", args = "",       desc = "Pi Roam PTY terminal",    aliases = { "/term" } },
   { cmd = "/shell",    args = "",       desc = "Local shell in folder" },
   { cmd = "/files",    args = "",       desc = "Rex File Browser" },
@@ -98,14 +99,23 @@ end
 local function save_current_draft(block)
   local key = current_draft_key(block)
   if not key or not block.cache.composer then return end
-  hub.save_draft(key, block.cache.composer.text or "", block.cache.pending_mentions or {})
+  local txt = (block.cache.multiline_text and block.cache.multiline_text ~= "")
+    and block.cache.multiline_text
+    or (block.cache.composer.text or "")
+  hub.save_draft(key, txt, block.cache.pending_mentions or {})
 end
 
 local function restore_draft(block)
   local key = current_draft_key(block)
   if not key or not block.cache.composer then return end
   local txt, pm = hub.load_draft(key)
-  block.cache.composer.text = txt
+  if txt:find("\n", 1, true) then
+    block.cache.multiline_text = txt
+    block.cache.composer.text = ""
+  else
+    block.cache.multiline_text = nil
+    block.cache.composer.text = txt
+  end
   block.cache.pending_mentions = pm
 end
 
@@ -674,6 +684,7 @@ end
 local function clear_active_sub(block)
   stop_spinner_timer(block)
   ui.stop_nvim_sync(block)
+  ui.stop_nvim_compose(block)
   if block.cache.active_sub then
     bridge.unsubscribe(block.cache.active_sub)
     block.cache.active_sub = nil
@@ -731,6 +742,10 @@ navigate_to = function(block, target)
   block.cache.mention_searching = false
   block.cache.mention_search_gen = (block.cache.mention_search_gen or 0) + 1
   block.cache.pending_mentions = {}
+  block.cache.multiline_text = nil
+  block.cache.hist_idx = nil
+  block.cache.hist_saved = nil
+  block.state.send_to = "agent"
   block.cache.transcript = transcript.new({ follow_tail = true })
 
   if block.state.mode == "chat" and block.state.session ~= "" then
@@ -980,7 +995,11 @@ local function run_slash_command(block, text)
 
   if cl == "/clear" then
     block.cache.composer.text = ""
+    block.cache.multiline_text = nil
+    block.cache.hist_idx = nil
+    block.cache.hist_saved = nil
     block.cache.pending_mentions = {}
+    ui.stop_nvim_compose(block)
     hub.clear_draft(current_draft_key(block))
     block:redraw()
     return true
@@ -1002,6 +1021,15 @@ local function run_slash_command(block, text)
     block.cache.composer.text = ""
     block:redraw()
     open_native_modal(block, "plugins")
+    return true
+  elseif cl == "/share" then
+    block.cache.composer.text = ""
+    if block.state.mode ~= "chat" then
+      set_toast(block, "/share works inside an active Chat session", true)
+      return true
+    end
+    block:redraw()
+    open_native_modal(block, "share")
     return true
   elseif cl == "/compact" then
     if block.state.mode ~= "chat" then
@@ -1083,11 +1111,123 @@ local function run_slash_command(block, text)
   return false
 end
 
+local function first_running_terminal(data)
+  for _, t in ipairs((data and data.terminals) or {}) do
+    if type(t) == "table" and type(t.run) == "table" and t.run.kind == "running" and t.terminal then
+      return t
+    end
+  end
+  return nil
+end
+
+local function open_or_attach_terminal(block)
+  if block.state.mode ~= "chat" then return end
+  local running = first_running_terminal(block.cache.session_data)
+  if running then
+    execute_add_pane(block, { id = "attach_term", terminal = running.terminal })
+  else
+    execute_add_pane(block, { id = "pi_term" })
+  end
+end
+
+local function count_multiline_lines(txt)
+  local n = 1
+  for _ in tostring(txt or ""):gmatch("\n") do n = n + 1 end
+  return n
+end
+
+local function open_compose_in_nvim(block)
+  local m = block.state.mode or "start"
+  if m ~= "chat" and m ~= "start" then return end
+  local initial = (block.cache.multiline_text and block.cache.multiline_text ~= "")
+    and block.cache.multiline_text
+    or (block.cache.composer.text or "")
+  ui.open_nvim_compose(block, initial, function(new_raw)
+    local trimmed = tostring(new_raw or ""):gsub("\r\n", "\n"):gsub("\n+$", "")
+    block.cache.hist_idx = nil
+    block.cache.hist_saved = nil
+    block.cache.composing = true
+    if trimmed:find("\n", 1, true) then
+      block.cache.multiline_text = trimmed
+      block.cache.composer.text = ""
+    else
+      block.cache.multiline_text = nil
+      block.cache.composer.text = trimmed
+    end
+    block:redraw()
+  end, function(msg, is_err)
+    set_toast(block, msg, is_err)
+  end)
+end
+
+local function toggle_chat_mode(block)
+  if block.state.mode ~= "chat" then return end
+  if block.state.send_to == "people" then
+    block.state.send_to = "agent"
+    set_toast(block, "Agent mode: messaging Pi (^G for people)")
+  else
+    block.state.send_to = "people"
+    set_toast(block, "Chat mode: messaging people (^G for Pi)")
+  end
+  block:redraw()
+end
+
+local function history_key(block)
+  if block.state.mode == "chat" and block.state.session and block.state.session ~= "" then
+    return block.state.session
+  end
+  return "__start__"
+end
+
+local function set_composer_value(block, val)
+  local s = tostring(val or "")
+  if s:find("\n", 1, true) then
+    block.cache.multiline_text = s
+    block.cache.composer.text = ""
+  else
+    block.cache.multiline_text = nil
+    block.cache.composer.text = s
+  end
+end
+
+local function cycle_prompt_history(block, dir)
+  local key = history_key(block)
+  local list = hub.history[key]
+  if not list or #list == 0 then return false end
+
+  if dir < 0 then
+    if block.cache.hist_idx == nil then
+      block.cache.hist_saved = (block.cache.multiline_text and block.cache.multiline_text ~= "")
+        and block.cache.multiline_text
+        or (block.cache.composer.text or "")
+      block.cache.hist_idx = #list
+    elseif block.cache.hist_idx > 1 then
+      block.cache.hist_idx = block.cache.hist_idx - 1
+    end
+    set_composer_value(block, list[block.cache.hist_idx])
+    block:redraw()
+    return true
+  else
+    if block.cache.hist_idx == nil then return false end
+    if block.cache.hist_idx < #list then
+      block.cache.hist_idx = block.cache.hist_idx + 1
+      set_composer_value(block, list[block.cache.hist_idx])
+    else
+      block.cache.hist_idx = nil
+      set_composer_value(block, block.cache.hist_saved or "")
+      block.cache.hist_saved = nil
+    end
+    block:redraw()
+    return true
+  end
+end
+
 local function submit_chat_or_start(block)
-  local text = block.cache.composer.text or ""
+  local is_multiline = (block.cache.multiline_text ~= nil and block.cache.multiline_text ~= "")
+  local text = is_multiline and block.cache.multiline_text or (block.cache.composer.text or "")
   if text:match("^%s*$") then return end
 
-  if text:sub(1, 1) == "/" then
+  if not is_multiline and text:sub(1, 1) == "/" then
     -- If user typed args (e.g. "/compact keep details"), run full text;
     -- otherwise if slash popup is open with a highlighted command, run that command!
     local has_args = text:find("%s+%S") ~= nil
@@ -1104,6 +1244,12 @@ local function submit_chat_or_start(block)
       return
     end
   end
+
+  hub.push_history(history_key(block), text)
+  block.cache.hist_idx = nil
+  block.cache.hist_saved = nil
+  block.cache.multiline_text = nil
+  ui.stop_nvim_compose(block)
 
   if block.state.mode == "start" then
     local title = text:gsub("\n.*", ""):sub(1, 48)
@@ -1129,27 +1275,29 @@ local function submit_chat_or_start(block)
         return
       end
       local sid = res.workspace
-      navigate_to(block, { mode = "chat", session = sid, title = title })
-      hub.active_target = { mode = "chat", session = sid, title = title }
-      hub.redraw_rails()
-      block.cache.optimistic = { text = text, sent_at = os.time() * 1000, baseline_id = 0 }
-      sync_spinner_timer(block)
-      refresh_transcript(block, true)
-      block:redraw()
-      bridge.request("chat_submit", {
-        session = sid,
-        conversation = "1",
-        text = text,
-        parts = submit_parts,
-        whenBusy = "steer",
-        to = "agent",
-      }, function(ok2, err2)
-        if not ok2 then
-          block.cache.optimistic = nil
-          sync_spinner_timer(block)
-          refresh_transcript(block, false)
-          set_toast(block, "Send failed: " .. tostring(err2), true)
-        end
+      block:after(0, function()
+        navigate_to(block, { mode = "chat", session = sid, title = title })
+        hub.active_target = { mode = "chat", session = sid, title = title }
+        hub.redraw_rails()
+        block.cache.optimistic = { text = text, sent_at = os.time() * 1000, baseline_id = 0 }
+        sync_spinner_timer(block)
+        refresh_transcript(block, true)
+        block:redraw()
+        bridge.request("chat_submit", {
+          session = sid,
+          conversation = "1",
+          text = text,
+          parts = submit_parts,
+          whenBusy = "steer",
+          to = "agent",
+        }, function(ok2, err2)
+          if not ok2 then
+            block.cache.optimistic = nil
+            sync_spinner_timer(block)
+            refresh_transcript(block, false)
+            set_toast(block, "Send failed: " .. tostring(err2), true)
+          end
+        end)
       end)
     end)
     block:redraw()
@@ -1161,12 +1309,15 @@ local function submit_chat_or_start(block)
   local entries = (data and data.entries) or {}
   local last_id = (#entries > 0 and entries[#entries].id) or 0
   local submit_parts = build_submit_parts(text, block.cache.pending_mentions)
+  local send_to = block.state.send_to or "agent"
   block.cache.composer.text = ""
   block.cache.pending_mentions = {}
   hub.clear_draft(block.state.session)
-  block.cache.optimistic = { text = text, sent_at = os.time() * 1000, baseline_id = last_id }
-  sync_spinner_timer(block)
-  refresh_transcript(block, true)
+  if send_to == "agent" then
+    block.cache.optimistic = { text = text, sent_at = os.time() * 1000, baseline_id = last_id }
+    sync_spinner_timer(block)
+    refresh_transcript(block, true)
+  end
   block:redraw()
 
   bridge.request("chat_submit", {
@@ -1175,7 +1326,7 @@ local function submit_chat_or_start(block)
     text = text,
     parts = submit_parts,
     whenBusy = block.state.when_busy or "steer",
-    to = "agent",
+    to = send_to,
   }, function(ok, err)
     if not ok then
       block.cache.optimistic = nil
@@ -1347,11 +1498,23 @@ local function draw_composer_dock(block, area, opts, start_y)
   block.cache.mention_cands = mention_cands
   block.cache.mention_at_info = at_info
 
-  -- Dock row above composer (Chat only: Subagents / Follow left, Detail/Bell right)
+  -- Dock row above composer (Chat only: Running Term / Subagents / Follow left; Elevations / Share / Detail right)
   if opts.show_dock ~= false then
     local dock_row
     dock_row, y_area = y_area:cut_top(1)
     local lx = 1
+    if opts.running_term then
+      local tnum = tostring(opts.running_term.number or "1")
+      local t_full = "▸ Term #" .. tnum .. " (^T)"
+      ui.print_spans(dock_row, lx, 1, {
+        { text = "▸ ", style = st.ok_bold },
+        { text = "Term #" .. tnum, style = st.cyan },
+        { text = " (^T)", style = st.dim },
+      })
+      local tw = rex.text.width(t_full)
+      block.cache.hit.running_term = { y = cur_y, x1 = col_x0 + lx, x2 = col_x0 + lx + tw - 1, terminal = opts.running_term.terminal }
+      lx = lx + tw + 2
+    end
     if opts.subagent_count and opts.subagent_count > 0 then
       local s_lbl = "▸ Subagents · " .. tostring(opts.subagent_count) .. " (B)"
       dock_row:print(lx, 1, st.accent(s_lbl))
@@ -1365,16 +1528,38 @@ local function draw_composer_dock(block, area, opts, start_y)
       local fw = rex.text.width(f_lbl)
       block.cache.hit.follow = { y = cur_y, x1 = col_x0 + lx, x2 = col_x0 + lx + fw - 1 }
     end
+
+    -- Right side: [⚡N]  [👥N / Share]  Detail:Standard · 🔔
     local dname = DETAIL_NAMES[block.state.detail_level or 2] or "Standard"
     local detail_full = "Detail:" .. dname .. " · 🔔"
     local dw = rex.text.width(detail_full)
-    local dx = math.max(1, col.width - dw + 1)
-    ui.print_spans(dock_row, dx, 1, {
+    local share_lbl = (opts.presence_count and opts.presence_count > 0)
+      and ("👥" .. tostring(opts.presence_count))
+      or "Share"
+    local shw = rex.text.width(share_lbl)
+    local elev_lbl = (opts.elevation_count and opts.elevation_count > 0)
+      and ("⚡" .. tostring(opts.elevation_count))
+      or nil
+    local elw = elev_lbl and rex.text.width(elev_lbl) or 0
+
+    local total_rw = dw + 2 + shw + (elev_lbl and (elw + 2) or 0)
+    local rx = math.max(1, col.width - total_rw + 1)
+
+    if elev_lbl then
+      dock_row:print(rx, 1, st.warn_bold(elev_lbl))
+      block.cache.hit.elevations = { y = cur_y, x1 = col_x0 + rx, x2 = col_x0 + rx + elw - 1 }
+      rx = rx + elw + 2
+    end
+    dock_row:print(rx, 1, st.dim(share_lbl))
+    block.cache.hit.share = { y = cur_y, x1 = col_x0 + rx, x2 = col_x0 + rx + shw - 1 }
+    rx = rx + shw + 2
+
+    ui.print_spans(dock_row, rx, 1, {
       { text = "Detail:", style = st.dim },
       { text = dname, style = st.cyan },
       { text = " · 🔔", style = st.dim },
     })
-    block.cache.hit.detail = { y = cur_y, x1 = col_x0 + dx, x2 = col_x0 + col.width }
+    block.cache.hit.detail = { y = cur_y, x1 = col_x0 + rx, x2 = col_x0 + col.width }
     cur_y = cur_y + 1
   end
 
@@ -1418,21 +1603,58 @@ local function draw_composer_dock(block, area, opts, start_y)
   end
   cur_y = cur_y + 1
 
-  local in_row, after_in = after_top:cut_top(1)
-  in_row:print(1, 1, b_st("│ "))
-  local _, inner = in_row:cut_left(2)
-  local field_area, right_border = inner:cut_right(2)
-  right_border:print(1, 1, b_st(" │"))
-  field_area:field(block.cache.composer, {
-    focused = block.cache.composing,
-    placeholder = opts.placeholder or "Message Pi…",
-  })
-  cur_y = cur_y + 1
+  local after_in
+  if opts.multiline_text and opts.multiline_text ~= "" then
+    local nlines = count_multiline_lines(opts.multiline_text)
+    local first_line = opts.multiline_text:match("^([^\n]*)") or ""
+    local mrow1, rest_m = after_top:cut_top(1)
+    mrow1:print(1, 1, b_st("│ "))
+    ui.print_spans(mrow1, 3, 1, {
+      { text = "[Multiline · " .. tostring(nlines) .. " lines", style = st.accent },
+      { text = " · ↵ send · ^E edit · Esc clear]", style = st.dim },
+    }, math.max(3, mrow1.width - 2))
+    mrow1:print_right(1, b_st(" │"))
+    cur_y = cur_y + 1
+
+    local mrow2
+    mrow2, after_in = rest_m:cut_top(1)
+    mrow2:print(1, 1, b_st("│ "))
+    ui.print_spans(mrow2, 3, 1, {
+      { text = first_line ~= "" and first_line or "(blank first line)", style = first_line ~= "" and st.plain or st.dim },
+    }, math.max(3, mrow2.width - 2))
+    mrow2:print_right(1, b_st(" │"))
+    cur_y = cur_y + 1
+  else
+    local in_row
+    in_row, after_in = after_top:cut_top(1)
+    in_row:print(1, 1, b_st("│ "))
+    local _, inner = in_row:cut_left(2)
+    local field_area, right_border = inner:cut_right(2)
+    right_border:print(1, 1, b_st(" │"))
+    field_area:field(block.cache.composer, {
+      focused = block.cache.composing,
+      placeholder = opts.placeholder or "Message Pi…",
+    })
+    if (block.cache.composer.text or "") == "" and opts.placeholder and opts.placeholder ~= "" then
+      ui.print_spans(field_area, block.cache.composing and 2 or 1, 1, {
+        { text = opts.placeholder, style = st.dim },
+      })
+    end
+    cur_y = cur_y + 1
+  end
 
   local act_row, after_act = after_in:cut_top(1)
   act_row:print(1, 1, b_st("│ "))
   act_row:print(3, 1, st.plus_action("+"))
   local ax = 5
+  if opts.chat_mode == true then
+    ui.print_spans(act_row, ax, 1, {
+      { text = "[Chat · people ", style = st.warn_bold },
+      { text = "^G", style = st.dim },
+      { text = "]", style = st.warn_bold },
+    })
+    ax = ax + 20
+  end
   local active_m_n = count_active_mentions(block.cache.composer.text or "", block.cache.pending_mentions)
   if active_m_n > 0 then
     local mbadge = "@" .. tostring(active_m_n)
@@ -1559,14 +1781,15 @@ local function draw_chat(block, frame)
   ui.hline(top:row(2), 1, st.divider)
 
   local no_model = (data.model == nil)
-  local comp_txt = block.cache.composer.text or ""
-  local slash_matches = block.cache.composing and match_slash_commands(comp_txt, block.cache.slash_dismissed) or nil
-  local at_info = (block.cache.composing and not slash_matches)
+  local has_multiline = (block.cache.multiline_text ~= nil and block.cache.multiline_text ~= "")
+  local comp_txt = has_multiline and "" or (block.cache.composer.text or "")
+  local slash_matches = (block.cache.composing and not has_multiline) and match_slash_commands(comp_txt, block.cache.slash_dismissed) or nil
+  local at_info = (block.cache.composing and not has_multiline and not slash_matches)
     and detect_at_mention(comp_txt, block.cache.mention_dismissed_at, block.cache.pending_mentions)
     or nil
   local mention_cands = at_info and build_mention_candidates(block, at_info.query) or nil
   local pop_h = slash_matches and slash_popup_height(slash_matches) or mention_popup_height(at_info, mention_cands)
-  local composer_h = 6 + (no_model and 1 or 0) + pop_h
+  local composer_h = 6 + (no_model and 1 or 0) + (has_multiline and 1 or 0) + pop_h
   local mid, hints_row = body:cut_bottom(1)
   local toast_row
   if block.cache.toast then mid, toast_row = mid:cut_bottom(1) end
@@ -1575,6 +1798,13 @@ local function draw_chat(block, frame)
 
   -- Centered rich styled transcript column
   local tcol = ui.center_column(mid, 92)
+  local tcol_x0 = mid.width > 92 and math.floor((mid.width - 92) / 2) or 0
+  block.cache.hit.transcript_area = {
+    y1 = 3,
+    y2 = 2 + mid.height,
+    x1 = tcol_x0 + 1,
+    x2 = tcol_x0 + tcol.width,
+  }
   if block.cache.last_width ~= tcol.width then
     block.cache.last_width = tcol.width
     if data.entries or block.cache.optimistic then
@@ -1597,6 +1827,16 @@ local function draw_chat(block, frame)
     end
   end
 
+  local is_chat_mode = (block.state.send_to == "people")
+  local comp_placeholder
+  if is_chat_mode then
+    comp_placeholder = "Message the people here… (^G Pi)"
+  elseif block.cache.composing then
+    comp_placeholder = "Message Pi… (/command or @mention)"
+  else
+    comp_placeholder = "Press i to message Pi…"
+  end
+
   draw_composer_dock(block, comp_area, {
     no_model = no_model,
     busy = (data.live and data.live.busy == true) or block.cache.optimistic ~= nil,
@@ -1605,12 +1845,17 @@ local function draw_chat(block, frame)
     model_label = "Choose a model",
     location_label = loc_lbl,
     figures = data.figures,
+    running_term = first_running_terminal(data),
     subagent_count = #(data.subagents or {}),
+    elevation_count = #(data.elevations or {}),
+    presence_count = (data.presence and tonumber(data.presence.count)) or 0,
     follow_paused = block.cache.transcript.follow_tail == false,
     slash_matches = slash_matches,
     at_info = at_info,
     mention_cands = mention_cands,
-    placeholder = block.cache.composing and "Message Pi… (/command or @mention)" or "Press i to message Pi…",
+    multiline_text = block.cache.multiline_text,
+    chat_mode = is_chat_mode,
+    placeholder = comp_placeholder,
   }, comp_start_y)
 
   if toast_row then
@@ -1620,10 +1865,10 @@ local function draw_chat(block, frame)
   if block.cache.composing then
     hints_row:hints{
       { key = "↵", label = "send" },
-      { key = "/", label = "commands" },
-      { key = "@", label = "mention" },
+      { key = "^E", label = "nvim" },
+      { key = "^G", label = is_chat_mode and "to Pi" or "to people" },
       { key = "^P", label = "model" },
-      { key = "^W", label = "folder" },
+      { key = "^T", label = "term" },
       { key = "^N", label = "+ pane" },
       { key = "Esc", label = "normal" },
     }
@@ -1632,11 +1877,11 @@ local function draw_chat(block, frame)
       { key = "i", label = "compose" },
       { key = "+", label = "pane" },
       { key = "S", label = "steps" },
+      { key = "A", label = "share" },
       { key = "m", label = "model" },
       { key = "w", label = "folder" },
       { key = "v", label = "detail" },
       { key = "$", label = "figures" },
-      { key = "Q", label = "quote" },
     }
     if has_earlier_entries(block, data) then
       h[#h + 1] = { key = "E", label = "earlier" }
@@ -1671,15 +1916,16 @@ local function draw_start(block, frame)
   local toast_row
   if block.cache.toast then mid, toast_row = mid:cut_bottom(1) end
 
-  local comp_txt = block.cache.composer.text or ""
-  local slash_matches = block.cache.composing and match_slash_commands(comp_txt, block.cache.slash_dismissed) or nil
-  local at_info = (block.cache.composing and not slash_matches)
+  local has_multiline = (block.cache.multiline_text ~= nil and block.cache.multiline_text ~= "")
+  local comp_txt = has_multiline and "" or (block.cache.composer.text or "")
+  local slash_matches = (block.cache.composing and not has_multiline) and match_slash_commands(comp_txt, block.cache.slash_dismissed) or nil
+  local at_info = (block.cache.composing and not has_multiline and not slash_matches)
     and detect_at_mention(comp_txt, block.cache.mention_dismissed_at, block.cache.pending_mentions)
     or nil
   local mention_cands = at_info and build_mention_candidates(block, at_info.query) or nil
   local pop_h = slash_matches and slash_popup_height(slash_matches) or mention_popup_height(at_info, mention_cands)
   local col = ui.center_column(mid, 76)
-  local needed_h = 12 + pop_h
+  local needed_h = 12 + (has_multiline and 1 or 0) + pop_h
   local pad_top = math.max(1, math.floor((col.height - needed_h) / 2))
   local _, center = col:cut_top(pad_top)
 
@@ -1726,6 +1972,7 @@ local function draw_start(block, frame)
     slash_matches = slash_matches,
     at_info = at_info,
     mention_cands = mention_cands,
+    multiline_text = block.cache.multiline_text,
     model_name = sm and sm.model or nil,
     model_thinking = sm and sm.thinking or nil,
     model_label = "Choose a model (^P)",
@@ -2272,6 +2519,14 @@ function M.register()
 
         -- Chat & Start interactive dock / warning / composer / footer regions
         if mode == "chat" or mode == "start" then
+          if in_rect(x, y, hit.running_term) and mode == "chat" then
+            execute_add_pane(block, { id = "attach_term", terminal = hit.running_term.terminal })
+            return
+          end
+          if (in_rect(x, y, hit.elevations) or in_rect(x, y, hit.share)) and mode == "chat" then
+            open_native_modal(block, "share")
+            return
+          end
           if in_rect(x, y, hit.stop_btn) and mode == "chat" then
             bridge.request("chat_abort", { session = block.state.session, conversation = tostring(block.state.conversation or "1") }, function(ok, err)
               set_toast(block, ok and "Stopped" or tostring(err), not ok)
@@ -2309,6 +2564,29 @@ function M.register()
             block.cache.composing = true
             block:redraw()
             return
+          end
+          if mode == "chat" and in_rect(x, y, hit.transcript_area) then
+            local rel_y = y - hit.transcript_area.y1 + 1
+            local thit = block.cache.transcript:hit_at(rel_y)
+            if thit then
+              if thit.kind == "steps" then
+                open_native_modal(block, "steps", nil, { initial_sel = thit.step_idx })
+                return
+              elseif thit.kind == "compaction" then
+                open_native_modal(block, "text_popup", nil, {
+                  title = "Context Compaction Summary",
+                  body = thit.text or "",
+                }, "Context Compaction Summary")
+                return
+              elseif thit.kind == "file" and thit.path then
+                local base = thit.path:match("([^/]+)$") or thit.path
+                local _, ferr = ui.open_split(block.id, "com.superlogical.viewer.file", base, {
+                  path = thit.path,
+                }, { direction = "horizontal", side = "after", ratio = 0.55 })
+                if ferr then set_toast(block, tostring(ferr), true) end
+                return
+              end
+            end
           end
         end
 
@@ -2367,7 +2645,14 @@ function M.register()
         if block.state.mode == "chat" then open_native_modal(block, "add_pane") end
       end,
       ["ctrl+t"] = function(block)
-        if block.state.mode == "chat" then execute_add_pane(block, { id = "pi_term" }) end
+        if block.state.mode == "chat" then open_or_attach_terminal(block) end
+      end,
+      ["ctrl+e"] = function(block)
+        local m = block.state.mode or "start"
+        if m == "chat" or m == "start" then open_compose_in_nvim(block) end
+      end,
+      ["ctrl+g"] = function(block)
+        if block.state.mode == "chat" then toggle_chat_mode(block) end
       end,
       ["ctrl+c"] = function(block)
         if block.state.mode == "chat" then
@@ -2432,7 +2717,9 @@ function M.register()
       if mode == "chat" or mode == "start" then
         if k == "ctrl+p" or (ev and ev.ctrl and k == "p") then open_native_modal(block, "model") return end
         if (k == "ctrl+n" or (ev and ev.ctrl and k == "n")) and mode == "chat" then open_native_modal(block, "add_pane") return end
-        if (k == "ctrl+t" or (ev and ev.ctrl and k == "t")) and mode == "chat" then execute_add_pane(block, { id = "pi_term" }) return end
+        if (k == "ctrl+t" or (ev and ev.ctrl and k == "t")) and mode == "chat" then open_or_attach_terminal(block) return end
+        if k == "ctrl+e" or (ev and ev.ctrl and k == "e") then open_compose_in_nvim(block) return end
+        if (k == "ctrl+g" or (ev and ev.ctrl and k == "g")) and mode == "chat" then toggle_chat_mode(block) return end
         if (k == "ctrl+c" or (ev and ev.ctrl and k == "c")) and mode == "chat" then
           bridge.request("chat_abort", { session = block.state.session, conversation = tostring(block.state.conversation or "1") }, function(ok, err)
             set_toast(block, ok and "Stopped" or tostring(err), not ok)
@@ -2477,16 +2764,25 @@ function M.register()
         end
       end
 
-      -- Compose input routing for Chat & Start (with interactive /commands & @mentions popups)
+      -- Compose input routing for Chat & Start (with interactive /commands, @mentions, multiline, & history)
       if (mode == "chat" or mode == "start") and block.cache.composing then
-        local txt = block.cache.composer.text or ""
-        local slash_matches = match_slash_commands(txt, block.cache.slash_dismissed)
-        local at_info = (not slash_matches)
+        local has_multiline = (block.cache.multiline_text ~= nil and block.cache.multiline_text ~= "")
+        local txt = has_multiline and "" or (block.cache.composer.text or "")
+        local slash_matches = (not has_multiline) and match_slash_commands(txt, block.cache.slash_dismissed) or nil
+        local at_info = (not has_multiline and not slash_matches)
           and detect_at_mention(txt, block.cache.mention_dismissed_at, block.cache.pending_mentions)
           or nil
         local mention_cands = at_info and (block.cache.mention_cands or build_mention_candidates(block, at_info.query)) or nil
 
         if ui.is_esc(ev) then
+          if has_multiline then
+            block.cache.multiline_text = nil
+            block.cache.hist_idx = nil
+            block.cache.hist_saved = nil
+            ui.stop_nvim_compose(block)
+            set_toast(block, "Cleared multiline draft")
+            return
+          end
           if slash_matches then
             block.cache.slash_dismissed = true
             block:redraw()
@@ -2517,6 +2813,10 @@ function M.register()
         elseif at_info and mention_cands and #mention_cands > 0 and k == "up" then
           move_mention_sel(block, -1)
           return
+        elseif not slash_matches and not at_info and k == "up" and ((txt == "" and not has_multiline) or block.cache.hist_idx ~= nil) then
+          if cycle_prompt_history(block, -1) then return end
+        elseif not slash_matches and not at_info and k == "down" and block.cache.hist_idx ~= nil then
+          if cycle_prompt_history(block, 1) then return end
         elseif k == "tab" then
           if slash_matches and #slash_matches > 0 then
             local chosen = slash_matches[block.cache.slash_sel or 1] or slash_matches[1]
@@ -2543,11 +2843,16 @@ function M.register()
           end
           submit_chat_or_start(block)
           return
+        elseif has_multiline then
+          -- Multiline draft active: Enter sends, ^E edits in Neovim, Esc clears
+          return
         else
           local prev_txt = txt
           block.cache.composer:key(ev)
           local next_txt = block.cache.composer.text or ""
           if next_txt ~= prev_txt then
+            block.cache.hist_idx = nil
+            block.cache.hist_saved = nil
             block.cache.slash_dismissed = false
             block.cache.slash_sel = 1
             local next_at = detect_at_mention(next_txt, nil, block.cache.pending_mentions)
@@ -2582,6 +2887,8 @@ function M.register()
           open_native_modal(block, "model")
         elseif ch == "S" then
           open_native_modal(block, "steps")
+        elseif ch == "A" then
+          open_native_modal(block, "share")
         elseif ch == "$" then
           open_native_modal(block, "figures")
         elseif ch == "s" then

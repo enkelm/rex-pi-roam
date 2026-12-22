@@ -487,6 +487,70 @@ function M.stop_nvim_sync(block)
   end
 end
 
+function M.stop_nvim_compose(block)
+  if block and block.cache and block.cache.compose_nvim_timer then
+    pcall(function() block.cache.compose_nvim_timer:stop() end)
+    block.cache.compose_nvim_timer = nil
+    block.cache.compose_nvim_path = nil
+  end
+end
+
+-- Open a real native Rex Neovim split for composing a (possibly multi-line) prompt,
+-- writing initial text to /tmp/rex-piroam-compose-<block.id>.md and watching every 0.5s for saves.
+function M.open_nvim_compose(block, initial_text, on_update, on_toast)
+  on_toast = on_toast or function() end
+  local safe_id = tostring(block.id or "main"):gsub("[^%w%-_]", "_")
+  local tmp_path = "/tmp/rex-piroam-compose-" .. safe_id .. ".md"
+  local content = tostring(initial_text or "")
+
+  local f, ferr = io.open(tmp_path, "wb")
+  if not f then
+    on_toast("Failed to create compose file: " .. tostring(ferr), true)
+    return false
+  end
+  f:write(content)
+  f:close()
+
+  local editor_bin = resolve_editor_bin()
+  local res, err = M.open_split(block.id, "com.superlogical.terminal.shell", "nvim · Compose", {
+    command = { editor_bin, tmp_path },
+  }, {
+    direction = "horizontal",
+    side = "after",
+    ratio = 0.50,
+    focus = true,
+  })
+  if not res then
+    on_toast("Could not launch Neovim: " .. tostring(err), true)
+    return false
+  end
+
+  M.stop_nvim_compose(block)
+  local last_mtime = read_file_mtime(tmp_path)
+  local last_raw = content
+
+  block.cache.compose_nvim_path = tmp_path
+  block.cache.compose_nvim_timer = block:every(0.5, function()
+    local mtime = read_file_mtime(tmp_path)
+    if not mtime or mtime == last_mtime then return end
+    last_mtime = mtime
+
+    local rf = io.open(tmp_path, "rb")
+    if not rf then return end
+    local new_raw = rf:read("*a")
+    rf:close()
+    if new_raw == nil or new_raw == last_raw then return end
+    last_raw = new_raw
+
+    if type(on_update) == "function" then
+      on_update(new_raw)
+    end
+  end)
+
+  on_toast("Composing in Neovim (:w to sync)", false)
+  return true
+end
+
 -- Write a Markdown document or Instructions Thing to /tmp/rex-piroam-edit-<thing>.md,
 -- launch a real native Rex terminal running Neovim beside the pane, and auto-sync saves back to Pi Roam.
 function M.open_nvim_editor(block, opts)

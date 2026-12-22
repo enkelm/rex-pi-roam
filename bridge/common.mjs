@@ -166,3 +166,128 @@ export async function connectChord(nm, { onError, onClose } = {}) {
   if (onClose) socket.on("close", onClose);
   return { host, socket, port, token, WebSocket, v1, chord };
 }
+
+// Mirror Pi Roam's internal `Terminals` contract (defined in plugins/terminals/own.ts,
+// not emitted to dist/plugins/terminals/own.js) using runtime v1 + contract builders.
+export async function loadTerminalsContract(nm) {
+  const v1 = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/src/api/v1/index.js");
+  const termPluginMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/terminals/plugin.js");
+  const termContract = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/terminals/contract.js");
+  const envContract = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/environments/contract.js");
+  const harnessContract = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/harness/contract.js");
+
+  const {
+    bool,
+    Caller,
+    EpochMs,
+    int,
+    listOf,
+    lit,
+    method,
+    nul,
+    obj,
+    oneOf,
+    opt,
+    Server,
+    SessionId,
+    str,
+    TypedPath,
+    union,
+  } = v1;
+
+  const TERMINAL_SIZE = { cols: int({ min: 1, max: 1000 }), rows: int({ min: 1, max: 1000 }) };
+  const TerminalSize = obj(TERMINAL_SIZE);
+  const TerminalRun = union([
+    obj({ kind: lit("running") }),
+    obj({ kind: lit("ended"), at: EpochMs, exitCode: union([int(), nul()]) }),
+  ]);
+  const TerminalRow = obj({
+    terminal: termContract.TerminalId,
+    number: int({ min: 1 }),
+    name: str(),
+    location: harnessContract.Location,
+    opener: Caller,
+    openedAt: EpochMs,
+    run: TerminalRun,
+  });
+  const TerminalScreen = obj({
+    terminal: termContract.TerminalId,
+    title: str(),
+    reachable: bool(),
+    outputAt: EpochMs,
+  });
+  const TerminalPlace = obj({ machine: envContract.MachineId, folder: opt(TypedPath) });
+  const ColorScheme = oneOf("light", "dark");
+  const TerminalName = str({ min: 1, max: 60, pattern: "^[^\\n\\r]+$" });
+  const Closed = union([obj({ kind: lit("closed") }), obj({ kind: lit("busy"), program: str() })]);
+  const ResizeBy = union([obj({ kind: lit("drive"), drive: int({ min: 1 }) }), obj({ kind: lit("fit") })]);
+  const PAGE_COLORS = {
+    foreground: int({ min: 0, max: 0xffffff }),
+    background: int({ min: 0, max: 0xffffff }),
+  };
+
+  return termPluginMod.terminalsPlugin.remote("terminals", {
+    version: 1,
+    params: { session: SessionId },
+    hostAddress: () => Server(),
+    admission: obj({}),
+    state: {
+      terminals: listOf(TerminalRow),
+      screens: listOf(TerminalScreen),
+    },
+    methods: {
+      open: method(
+        obj({
+          at: TerminalPlace,
+          name: opt(TerminalName),
+          size: TerminalSize,
+          scheme: opt(ColorScheme),
+        }),
+        obj({ terminal: termContract.TerminalId }),
+      ),
+      attach: method(obj({ terminal: termContract.TerminalId }), obj({ url: str() })),
+      close: method(obj({ terminal: termContract.TerminalId, force: opt(bool()) }), Closed),
+      rename: method(obj({ terminal: termContract.TerminalId, name: union([TerminalName, lit("")]) })),
+      resize: method(obj({ terminal: termContract.TerminalId, ...TERMINAL_SIZE, by: ResizeBy })),
+      theme: method(obj({ terminal: termContract.TerminalId, ...PAGE_COLORS })),
+    },
+  });
+}
+
+// Mirror Pi Roam's internal `SessionDebug` contract (defined in plugins/debug/own.ts).
+export async function loadSessionDebugContract(nm) {
+  const v1 = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/src/api/v1/index.js");
+  const debugPluginMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/debug/plugin.js");
+  const harnessContract = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/harness/contract.js");
+
+  const { int, method, obj, opt, Session, SessionId, unknown, whileFollowed } = v1;
+  const StepsQuery = obj({
+    conversation: harnessContract.ConversationKey,
+    before: opt(int({ min: 1 })),
+    limit: int({ min: 1, max: 200 }),
+  });
+  const EntryQuery = obj({
+    conversation: harnessContract.ConversationKey,
+    entry: int({ min: 1 }),
+  });
+
+  return debugPluginMod.debugPlugin.remote("session-debug", {
+    version: 1,
+    params: { session: SessionId },
+    hostAddress: ({ session }) => Session({ session }),
+    admission: obj({}),
+    state: {
+      tasks: whileFollowed(unknown()),
+    },
+    methods: {
+      overview: method(obj({}), unknown()),
+      conversation: method(obj({ conversation: harnessContract.ConversationKey }), unknown()),
+      steps: method(StepsQuery, unknown()),
+      entry: method(EntryQuery, unknown()),
+      inspect: method(obj({}), unknown()),
+    },
+    ticks: {
+      configure: { gives: ["tasks", "overview", "conversation", "steps", "entry", "inspect"] },
+    },
+  });
+}

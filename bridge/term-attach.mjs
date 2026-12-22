@@ -6,7 +6,7 @@
 // Usage:
 //   node term-attach.mjs --session <sessionId> [--terminal <terminalId>] [--machine <machineId>] [--folder <path>] [--name <title>]
 
-import { findRuntimeNodeModules, importFromRuntime, connectChord } from "./common.mjs";
+import { findRuntimeNodeModules, importFromRuntime, connectChord, loadTerminalsContract } from "./common.mjs";
 
 const ACK_BATCH = 64 * 1024;
 const ACK_DELAY_MS = 50;
@@ -40,12 +40,8 @@ async function main() {
   });
   const ctx = v1.BACKGROUND_CONTEXT;
 
-  const terminalsOwn = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/terminals/own.js");
   const envMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/environments/contract.js");
-  const Terminals = terminalsOwn.Terminals;
-  if (!Terminals) {
-    throw new Error("Could not load Terminals contract from pi-roam/dist/plugins/terminals/own.js");
-  }
+  const Terminals = await loadTerminalsContract(nm);
 
   const termRef = await host.get(Terminals, { session }, ctx);
   let terminalId = args.terminal || "";
@@ -65,10 +61,9 @@ async function main() {
     const cols = Math.max(20, Math.min(1000, process.stdout.columns || 100));
     const rows = Math.max(5, Math.min(1000, process.stdout.rows || 30));
     const at = args.folder ? { machine: machineId, folder: args.folder } : { machine: machineId };
-    const opened = await termRef.open(
-      { at, name: args.name || "", size: { cols, rows } },
-      ctx,
-    );
+    const openPayload = { at, size: { cols, rows } };
+    if (args.name && args.name.trim()) openPayload.name = args.name.trim().slice(0, 60);
+    const opened = await termRef.open(openPayload, ctx);
     terminalId = opened.terminal;
   }
 
@@ -155,7 +150,11 @@ async function main() {
     while (!exiting) {
       try {
         const { url } = await termRef.attach({ terminal: terminalId }, ctx);
-        const wsUrl = url.startsWith("ws") ? url : `ws://127.0.0.1:${port}${url}`;
+        const wsUrl = url.startsWith("ws")
+          ? url
+          : url.startsWith("http")
+            ? url.replace(/^http/, "ws")
+            : `ws://127.0.0.1:${port}${url}`;
         const ws = new WebSocket(wsUrl);
         ws.binaryType = "nodebuffer";
         currentSocket = ws;
@@ -185,7 +184,9 @@ async function main() {
             const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
             if (expectingSnapshot) {
               expectingSnapshot = false;
-              process.stdout.write("\x1b[2J\x1b[H");
+              if (process.stdout.isTTY) {
+                process.stdout.write("\x1b[2J\x1b[H");
+              }
             }
             process.stdout.write(buf);
             noteBytes(buf.length);

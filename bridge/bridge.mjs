@@ -10,6 +10,8 @@ import {
   findRuntimeNodeModules,
   importFromRuntime,
   connectChord,
+  loadTerminalsContract,
+  loadSessionDebugContract,
 } from "./common.mjs";
 
 function emit(obj) {
@@ -128,6 +130,14 @@ function parseEntryRecord(rec) {
       text = msg.content;
     }
     const author = data.author || { kind: "person" };
+    const mentionTargets = (Array.isArray(data.mentions) ? data.mentions : [])
+      .map((m) => {
+        const lbl = m?.label;
+        const p = m?.subject?.path || null;
+        if (!lbl) return null;
+        return p ? { label: String(lbl), path: String(p), type: m?.type || "" } : null;
+      })
+      .filter(Boolean);
     return {
       id,
       kind,
@@ -135,6 +145,7 @@ function parseEntryRecord(rec) {
       authorName: author.name || "",
       text,
       mentions: (data.mentions || []).map((m) => m.label).filter(Boolean),
+      mentionTargets,
       timestamp: msg?.timestamp || null,
     };
   }
@@ -235,12 +246,31 @@ function parseEntryRecord(rec) {
   }
 
   if (kind === "pi.compaction" || kind === "pi.reset") {
+    const msg = model[0];
+    let summaryText = "";
+    if (msg && Array.isArray(msg.content)) {
+      summaryText = msg.content
+        .map((p) => (typeof p === "string" ? p : p?.text || ""))
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+    } else if (msg && typeof msg.content === "string") {
+      summaryText = msg.content.trim();
+    }
+    if (!summaryText && typeof data.summary === "string") summaryText = data.summary.trim();
+    if (!summaryText && typeof data.reason === "string") summaryText = data.reason.trim();
+    // Strip Pi Roam's internal compaction wrapper tags if present
+    summaryText = summaryText
+      .replace(/^The conversation history before this point was compacted into the following summary:\s*<summary>\s*/i, "")
+      .replace(/\s*<\/summary>\s*$/i, "")
+      .trim();
     return {
       id,
       kind,
       role: "marker",
       label: kind === "pi.compaction" ? "Context compacted" : "Context handed off",
       reason: data.reason || "",
+      text: summaryText.slice(0, 24000),
       head: rec.head || null,
     };
   }
@@ -430,7 +460,8 @@ async function main() {
   const tools = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/tools/contract.js");
   const vcs = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/vcs/contract.js");
   const terminalsMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/terminals/contract.js");
-  const terminalsOwn = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/terminals/own.js").catch(() => ({}));
+  const TerminalsContract = await loadTerminalsContract(nm).catch(() => null);
+  const SessionDebugContract = await loadSessionDebugContract(nm).catch(() => null);
   const control = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/control/contract.js");
   const providers = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/providers/contract.js");
   const providersOwn = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/providers/own.js").catch(() => ({}));
@@ -449,6 +480,8 @@ async function main() {
     ArchivedList,
     SelectionList,
     MyMarks,
+    SessionElevations,
+    ShareList,
     PI_WORKSPACE,
     BACKGROUND_CONTEXT: ctx,
   } = v1;
@@ -833,6 +866,8 @@ async function main() {
       let agentRef = null;
       let convRef = null;
       let termRef = null;
+      let presenceRef = null;
+      let elevRef = null;
 
       let wsInfo = safeClone(wsRef.info?.value ?? null);
       let sessionThings = [];
@@ -848,6 +883,8 @@ async function main() {
       let machines = [];
       let recentFolders = [];
       let termList = [];
+      let presence = { count: 0, first: [] };
+      let elevations = [];
       let debounce = null;
 
       const pushNow = () => {
@@ -887,6 +924,8 @@ async function main() {
               machines,
               recentFolders,
               terminals: termList,
+              presence,
+              elevations,
               rawDocs: safeClone(convView?.docs || {}),
             },
           });
@@ -958,9 +997,9 @@ async function main() {
       }
 
       // Watch session terminals
-      if (terminalsOwn.Terminals) {
+      if (TerminalsContract) {
         try {
-          termRef = await holdAndGet(terminalsOwn.Terminals, { session });
+          termRef = await holdAndGet(TerminalsContract, { session });
           if (termRef.terminals) {
             watches.push(await startWatch(termRef.terminals, ctx, (tv) => {
               termList = safeClone(tv?.rows ?? tv ?? []) || [];
@@ -969,6 +1008,42 @@ async function main() {
           }
         } catch (err) {
           logErr(`Terminals(${session}): ${err?.message || err}`);
+        }
+      }
+
+      // Watch SessionPresence (gracefully ignored if unavailable)
+      if (sessions.SessionPresence) {
+        try {
+          presenceRef = await holdAndGet(sessions.SessionPresence, { session });
+          if (presenceRef.count) {
+            watches.push(await startWatch(presenceRef.count, ctx, (cv) => {
+              presence = { ...presence, count: Number(cv ?? 0) };
+              pushNow();
+            }));
+          }
+          if (presenceRef.first) {
+            watches.push(await startWatch(presenceRef.first, ctx, (fv) => {
+              presence = { ...presence, first: safeClone(fv) || [] };
+              pushNow();
+            }));
+          }
+        } catch (err) {
+          logErr(`SessionPresence(${session}): ${err?.message || err}`);
+        }
+      }
+
+      // Watch SessionElevations (gracefully ignored if unavailable)
+      if (SessionElevations) {
+        try {
+          elevRef = await holdAndGet(SessionElevations, { workspace: session });
+          if (elevRef.elevations) {
+            watches.push(await startWatch(elevRef.elevations, ctx, (ev) => {
+              elevations = safeClone(ev?.rows ?? ev ?? []) || [];
+              pushNow();
+            }));
+          }
+        } catch (err) {
+          logErr(`SessionElevations(${session}): ${err?.message || err}`);
         }
       }
 
@@ -989,6 +1064,8 @@ async function main() {
         try { convRef?.release?.(); } catch {}
         try { agentRef?.release?.(); } catch {}
         try { termRef?.release?.(); } catch {}
+        try { presenceRef?.release?.(); } catch {}
+        try { elevRef?.release?.(); } catch {}
         try { wsRef.release?.(); } catch {}
         try { thingsRef.release?.(); } catch {}
       };
@@ -1608,6 +1685,110 @@ async function main() {
         const existing = subs.get(args.sub);
         if (existing?.refresh) await existing.refresh();
         return reply(true, { ok: true });
+      }
+
+      if (op === "session_debug") {
+        if (!SessionDebugContract) {
+          return reply(true, { overview: null, conversation: null, tasks: null, error: "SessionDebug contract unavailable" });
+        }
+        const session = args.session;
+        if (!session) throw new Error("session is required");
+        const convKey = String(args.conversation || "1");
+        const timeoutMs = Math.max(1500, Math.min(15000, Number(args.timeoutMs || 5000)));
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(new Error("Session info (pi.debug) timed out — is the plugin enabled in /plugins?")), timeoutMs);
+        const dbgCtx = typeof v1.withAbortSignal === "function" ? v1.withAbortSignal(ac.signal, ctx) : ctx;
+        let ref = null;
+        try {
+          ref = await client.get(contractOf(SessionDebugContract), { session }, dbgCtx);
+          let overview = null;
+          let conversation = null;
+          let tasks = null;
+          let errMsg = null;
+
+          try {
+            overview = safeClone(await ref.overview({}, dbgCtx));
+          } catch (e) {
+            errMsg = e?.message || String(e);
+          }
+          try {
+            conversation = safeClone(await ref.conversation({ conversation: convKey }, dbgCtx));
+          } catch (e) {
+            if (!errMsg) errMsg = e?.message || String(e);
+          }
+          try {
+            if (ref.tasks && typeof ref.tasks.watch === "function") {
+              const tw = await ref.tasks.watch(dbgCtx);
+              tasks = safeClone(tw.value ?? ref.tasks.value ?? null);
+              await tw.stop?.();
+            } else if (ref.tasks && "value" in ref.tasks) {
+              tasks = safeClone(ref.tasks.value ?? null);
+            }
+          } catch (e) {
+            if (!errMsg) errMsg = e?.message || String(e);
+          }
+          return reply(true, { overview, conversation, tasks, error: errMsg });
+        } catch (err) {
+          const msg = ac.signal.aborted
+            ? (ac.signal.reason?.message || "Session info (pi.debug) unavailable — enable 'Session info' in /plugins")
+            : String(err?.message || err);
+          return reply(true, {
+            overview: null,
+            conversation: null,
+            tasks: null,
+            error: msg,
+          });
+        } finally {
+          clearTimeout(timer);
+          try { ref?.release?.(); } catch {}
+        }
+      }
+
+      if (op === "share_list") {
+        if (!ShareList) throw new Error("ShareList contract unavailable");
+        const concreteWs = await resolveConcreteWorkspace(args.workspace ?? PI_WORKSPACE);
+        const ref = await holdAndGet(ShareList, { workspace: concreteWs, thing: String(args.thing || "") });
+        let rows = [];
+        try {
+          if (ref.list) {
+            const w = await ref.list.watch(ctx);
+            rows = safeClone(w.value?.rows ?? w.value ?? []) || [];
+            await w.stop?.();
+          }
+        } finally {
+          try { ref.release?.(); } catch {}
+        }
+        let here = null;
+        if (sessions.SessionHere && concreteWs && !args.thing) {
+          let href = null;
+          try {
+            href = await holdAndGet(sessions.SessionHere, { session: concreteWs });
+            if (href.list) {
+              const hw = await href.list.watch(ctx);
+              here = safeClone(hw.value?.rows ?? hw.value ?? []) || [];
+              await hw.stop?.();
+            }
+          } catch {
+            // optional
+          } finally {
+            try { href?.release?.(); } catch {}
+          }
+        }
+        return reply(true, { rows, here });
+      }
+
+      if (op === "take_back_elevation") {
+        if (!SessionElevations) throw new Error("SessionElevations contract unavailable");
+        const ws = args.session || args.workspace;
+        const targetWorkspace = args.targetWorkspace;
+        if (!ws || !targetWorkspace) throw new Error("session and targetWorkspace are required");
+        const ref = await holdAndGet(SessionElevations, { workspace: ws });
+        try {
+          await ref.takeBack({ workspace: targetWorkspace }, ctx);
+          return reply(true, { ok: true });
+        } finally {
+          try { ref.release?.(); } catch {}
+        }
       }
 
       throw new Error(`Unknown op: ${op}`);

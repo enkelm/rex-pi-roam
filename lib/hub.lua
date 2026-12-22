@@ -19,6 +19,26 @@ local pending_spec = nil   -- transient spec passed synchronously to modal creat
 -- Per-session composer drafts: key (session_id or "__start__") -> { text = "...", pending_mentions = { ... } }
 M.drafts = {}
 
+-- Per-session sent prompt history: key (session_id or "__start__") -> { prompt1, prompt2, ... } (capped at 50)
+M.history = {}
+
+function M.push_history(key, text)
+  if not key or key == "" then key = "__start__" end
+  local t = tostring(text or "")
+  if t == "" or t:match("^%s*$") then return end
+  local list = M.history[key]
+  if not list then
+    list = {}
+    M.history[key] = list
+  end
+  if list[#list] ~= t then
+    list[#list + 1] = t
+    while #list > 50 do
+      table.remove(list, 1)
+    end
+  end
+end
+
 -- Cached global rail data (shared with Start / Home / Settings / Search / Modals)
 M.rail_data = nil
 M.active_target = { mode = "start" }

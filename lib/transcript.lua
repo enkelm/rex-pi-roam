@@ -509,17 +509,115 @@ local function build_tool_ticker_lines(tool_names, total_ms, has_error, col_widt
   return wrap_spans(spans, col_width, { seg("  ", st.plain) }, { seg("    ", st.plain) })
 end
 
-local function push_all(dst, src)
-  for _, item in ipairs(src) do dst[#dst + 1] = item end
+local function push_all(dst, src, hit)
+  for _, item in ipairs(src) do
+    if hit and item.hit == nil then
+      item.hit = hit
+    end
+    dst[#dst + 1] = item
+  end
 end
 
-local function centered_marker(text, style, col_width)
+local function centered_marker(text, style, col_width, hit)
   local w = rex.text.width(text)
   local pad = math.max(0, math.floor((col_width - w) / 2))
+  local line
   if pad > 0 then
-    return { seg(string.rep(" ", pad), ui.styles.plain), seg(text, style) }
+    line = { seg(string.rep(" ", pad), ui.styles.plain), seg(text, style) }
+  else
+    line = { seg(text, style) }
   end
-  return { seg(text, style) }
+  if hit then line.hit = hit end
+  return line
+end
+
+local function line_plain_text(line)
+  local parts = {}
+  for _, sp in ipairs(line or {}) do
+    if sp.text then parts[#parts + 1] = sp.text end
+  end
+  return table.concat(parts)
+end
+
+local function join_local_path(folder, rel)
+  if not rel or rel == "" then return "" end
+  if rel:sub(1, 1) == "/" then return rel end
+  if not folder or folder == "" then return rel end
+  if folder:sub(-1) == "/" then return folder .. rel end
+  return folder .. "/" .. rel
+end
+
+local function make_path_checker()
+  local cache = {}
+  local home = os.getenv("HOME") or ""
+  return function(raw_path)
+    if not raw_path or raw_path == "" then return nil end
+    local p = raw_path
+    -- Strip trailing punctuation and line/col suffixes (:123, #L10-L20)
+    p = p:gsub("[,;:%.%)%]`\"']+$", "")
+    p = p:gsub("#L%d+.*$", "")
+    p = p:gsub(":%d+:%d+$", "")
+    p = p:gsub(":%d+$", "")
+    p = p:gsub("[,;:%.%)%]`\"']+$", "")
+    if p:sub(1, 2) == "~/" and home ~= "" then
+      p = home .. p:sub(2)
+    end
+    if p:sub(1, 1) ~= "/" or #p < 3 then return nil end
+    if cache[p] ~= nil then
+      return cache[p] and p or nil
+    end
+    local f = io.open(p, "r")
+    if f then
+      -- Reject directories if read(0) or heuristic? In macOS/Linux io.open succeeds on dirs too;
+      -- quick check: f:read(0) returns "" on regular files and nil on directories.
+      local is_file = (f:read(0) ~= nil)
+      f:close()
+      cache[p] = is_file
+      return is_file and p or nil
+    end
+    cache[p] = false
+    return nil
+  end
+end
+
+local function attach_file_hits(lines_slice, check_file, mention_paths, base_folder)
+  for _, line in ipairs(lines_slice) do
+    if line.hit == nil and #line > 0 then
+      local txt = line_plain_text(line)
+      local found_path = nil
+
+      -- 1. Check explicit @mentioned file targets first
+      if mention_paths then
+        for _, mt in ipairs(mention_paths) do
+          if mt.label and txt:find("@" .. mt.label, 1, true) then
+            local cand = mt.path or join_local_path(base_folder, mt.label)
+            local okp = check_file(cand)
+            if okp then
+              found_path = okp
+              break
+            end
+          end
+        end
+      end
+
+      -- 2. Scan for absolute local paths (/Users/..., /tmp/..., /opt/..., /var/..., /etc/..., ~/...)
+      if not found_path then
+        for cand in txt:gmatch("([~/][%w%._%-%+/]+)") do
+          if cand:sub(1, 2) == "~/" or cand:find("^/Users/") or cand:find("^/tmp/") or cand:find("^/opt/") or cand:find("^/var/") or cand:find("^/etc/") or cand:find("^/private/") then
+            local okp = check_file(cand)
+            if okp then
+              found_path = okp
+              break
+            end
+          end
+        end
+      end
+
+      if found_path then
+        line.hit = { kind = "file", path = found_path }
+      end
+    end
+  end
 end
 
 -- Build the complete styled line array for Chat mode.
@@ -535,6 +633,33 @@ function M.build_chat_lines(opts)
   data = data or {}
   local live = data.live or {}
   local lines = {}
+  local check_file = make_path_checker()
+  local base_folder = data.location and data.location.folder or nil
+
+  -- Track step indices matching lib/modal.lua's build_steps_list()
+  local step_count = 0
+  local seen_call_ids = {}
+  local function note_assistant_calls(ent)
+    local first_idx = nil
+    if type(ent.toolCalls) == "table" then
+      for _, tc in ipairs(ent.toolCalls) do
+        step_count = step_count + 1
+        if not first_idx then first_idx = step_count end
+        local cid = tostring(tc.id or "")
+        if cid ~= "" then seen_call_ids[cid] = step_count end
+      end
+    end
+    return first_idx
+  end
+  local function note_tool_result(ent)
+    local cid = tostring(ent.toolCallId or "")
+    if cid ~= "" and seen_call_ids[cid] then
+      return seen_call_ids[cid]
+    end
+    step_count = step_count + 1
+    if cid ~= "" then seen_call_ids[cid] = step_count end
+    return step_count
+  end
 
   -- Top edge marker
   local edge
@@ -550,7 +675,9 @@ function M.build_chat_lines(opts)
 
   local function push_assistant_text_and_err(e)
     if e.text and e.text ~= "" then
-      push_all(lines, M.render_markdown(e.text, col_width))
+      local md_lines = M.render_markdown(e.text, col_width)
+      attach_file_hits(md_lines, check_file, nil, base_folder)
+      push_all(lines, md_lines)
       local ts = ui.format_clock(e.timestamp)
       local foot_parts = {}
       if ts ~= "" then foot_parts[#foot_parts + 1] = ts end
@@ -573,18 +700,35 @@ function M.build_chat_lines(opts)
     end
   end
 
+  local function build_entry_mention_paths(e)
+    local mpaths = {}
+    for _, mt in ipairs(e.mentionTargets or {}) do
+      if mt and mt.label then
+        mpaths[#mpaths + 1] = { label = mt.label, path = mt.path }
+      end
+    end
+    for _, lbl in ipairs(e.mentions or {}) do
+      if type(lbl) == "string" and lbl ~= "" then
+        mpaths[#mpaths + 1] = { label = lbl, path = nil }
+      end
+    end
+    return #mpaths > 0 and mpaths or nil
+  end
+
   local i = 1
   while i <= #entries do
     local e = entries[i]
     if e.role == "user" then
-      push_all(lines, M.render_bubble({
+      local blines = M.render_bubble({
         title = "You",
         sub = ui.format_clock(e.timestamp),
         text = e.text or "",
         mentions = e.mentions,
         col_width = col_width,
         right_align = true,
-      }))
+      })
+      attach_file_hits(blines, check_file, build_entry_mention_paths(e), base_folder)
+      push_all(lines, blines)
       lines[#lines + 1] = empty_line()
       i = i + 1
 
@@ -592,19 +736,30 @@ function M.build_chat_lines(opts)
       local tag = (e.role == "chat")
         and ("Chat · " .. (e.authorName or ""))
         or ("Subagent · " .. (e.authorName or ""))
-      push_all(lines, M.render_bubble({
+      local blines = M.render_bubble({
         title = tag,
         sub = ui.format_clock(e.timestamp),
         text = e.text or "",
         mentions = e.mentions,
         col_width = col_width,
         right_align = false,
-      }))
+      })
+      attach_file_hits(blines, check_file, build_entry_mention_paths(e), base_folder)
+      push_all(lines, blines)
       lines[#lines + 1] = empty_line()
       i = i + 1
 
     elseif e.role == "marker" then
-      lines[#lines + 1] = centered_marker("── " .. (e.label or "Marker") .. " ──", st.marker, col_width)
+      local mhit = nil
+      if e.kind == "pi.compaction" or e.kind == "pi.reset" then
+        mhit = {
+          kind = "compaction",
+          entry_id = e.id,
+          label = e.label or "Context compacted",
+          text = (e.text and e.text ~= "" and e.text) or (e.reason and e.reason ~= "" and e.reason) or "",
+        }
+      end
+      lines[#lines + 1] = centered_marker("── " .. (e.label or "Marker") .. " ──", st.marker, col_width, mhit)
       lines[#lines + 1] = empty_line()
       i = i + 1
 
@@ -615,6 +770,7 @@ function M.build_chat_lines(opts)
       local tool_names = {}
       local total_ms = 0
       local tool_errors = {}
+      local run_step_idx = nil
       while i <= #entries do
         local cur = entries[i]
         if cur.role == "assistant"
@@ -623,35 +779,43 @@ function M.build_chat_lines(opts)
           and (not cur.errorMessage or cur.errorMessage == "")
           and (detail_level < 3 or not cur.thinking or cur.thinking == "")
         then
+          local first_s = note_assistant_calls(cur)
+          if not run_step_idx then run_step_idx = first_s end
           for _, tc in ipairs(cur.toolCalls) do
             tool_names[#tool_names + 1] = tc.name or "tool"
           end
           i = i + 1
         elseif cur.role == "tool" then
+          local s_idx = note_tool_result(cur)
+          if not run_step_idx then run_step_idx = s_idx end
           if #tool_names == 0 then
             tool_names[#tool_names + 1] = cur.toolName or "tool"
           end
           total_ms = total_ms + (tonumber(cur.durationMs) or 0)
           if cur.isError then
             local msg = (cur.text or ""):gsub("%s+", " "):sub(1, math.max(20, col_width - 16))
-            tool_errors[#tool_errors + 1] = { name = cur.toolName or "tool", msg = msg }
+            tool_errors[#tool_errors + 1] = { name = cur.toolName or "tool", msg = msg, step_idx = s_idx }
           end
           i = i + 1
         else
           break
         end
       end
-      push_all(lines, build_tool_ticker_lines(tool_names, total_ms, #tool_errors > 0, col_width))
+      local steps_hit = { kind = "steps", step_idx = run_step_idx or math.max(1, step_count) }
+      push_all(lines, build_tool_ticker_lines(tool_names, total_ms, #tool_errors > 0, col_width), steps_hit)
       for _, te in ipairs(tool_errors) do
-        lines[#lines + 1] = {
+        local err_line = {
           seg("  ✕ ", st.tool_err),
           seg(te.name, st.tool_name),
           seg(": " .. te.msg, st.err),
         }
+        err_line.hit = { kind = "steps", step_idx = te.step_idx or steps_hit.step_idx }
+        lines[#lines + 1] = err_line
       end
       lines[#lines + 1] = empty_line()
 
     elseif e.role == "assistant" then
+      local first_s = note_assistant_calls(e)
       if detail_level >= 3 and e.thinking and e.thinking ~= "" then
         lines[#lines + 1] = { seg("  ┄ Thought ┄", st.thinking_hdr) }
         for _, wl in ipairs(ui.wrap_lines(e.thinking, col_width - 4)) do
@@ -662,11 +826,14 @@ function M.build_chat_lines(opts)
 
       if e.toolCalls and #e.toolCalls > 0 and detail_level >= 2 then
         if detail_level >= 4 then
-          for _, tc in ipairs(e.toolCalls) do
-            lines[#lines + 1] = {
+          for tc_i, tc in ipairs(e.toolCalls) do
+            local tc_step = (first_s or 1) + tc_i - 1
+            local hdr_l = {
               seg("  ▸ ", st.tool_dim),
               seg(tostring(tc.name or "tool"), st.tool_name),
             }
+            hdr_l.hit = { kind = "steps", step_idx = tc_step }
+            lines[#lines + 1] = hdr_l
             if tc.arguments then
               local encoded = tostring(rex.json.encode(tc.arguments) or "")
               for _, wl in ipairs(ui.wrap_lines(encoded:sub(1, 400), col_width - 6)) do
@@ -687,20 +854,24 @@ function M.build_chat_lines(opts)
           local j = i + 1
           while j <= #entries and entries[j].role == "tool" do
             local tr = entries[j]
+            local s_idx = note_tool_result(tr)
             total_ms = total_ms + (tonumber(tr.durationMs) or 0)
             if tr.isError then
               local msg = (tr.text or ""):gsub("%s+", " "):sub(1, math.max(20, col_width - 16))
-              tool_errors[#tool_errors + 1] = { name = tr.toolName or "tool", msg = msg }
+              tool_errors[#tool_errors + 1] = { name = tr.toolName or "tool", msg = msg, step_idx = s_idx }
             end
             j = j + 1
           end
-          push_all(lines, build_tool_ticker_lines(tool_names, total_ms, #tool_errors > 0, col_width))
+          local steps_hit = { kind = "steps", step_idx = first_s or math.max(1, step_count) }
+          push_all(lines, build_tool_ticker_lines(tool_names, total_ms, #tool_errors > 0, col_width), steps_hit)
           for _, te in ipairs(tool_errors) do
-            lines[#lines + 1] = {
+            local err_line = {
               seg("  ✕ ", st.tool_err),
               seg(te.name, st.tool_name),
               seg(": " .. te.msg, st.err),
             }
+            err_line.hit = { kind = "steps", step_idx = te.step_idx or steps_hit.step_idx }
+            lines[#lines + 1] = err_line
           end
           lines[#lines + 1] = empty_line()
           push_assistant_text_and_err(e)
@@ -712,6 +883,7 @@ function M.build_chat_lines(opts)
       end
 
     elseif e.role == "tool" then
+      local s_idx = note_tool_result(e)
       if detail_level >= 4 then
         local status = e.status or (e.isError and "error" or "done")
         local icon = (status == "error" and "✕")
@@ -726,11 +898,13 @@ function M.build_chat_lines(opts)
         if dur ~= "" then meta[#meta + 1] = dur end
         if ncalls > 0 then meta[#meta + 1] = tostring(ncalls) .. " call" .. (ncalls == 1 and "" or "s") end
         if status == "interrupted" or status == "cancelled" then meta[#meta + 1] = status end
-        lines[#lines + 1] = {
+        local tool_hdr = {
           seg("  " .. icon .. " ", icon_st),
           seg(e.toolName or "tool", st.tool_name),
           seg(#meta > 0 and (" (" .. table.concat(meta, " · ") .. ")") or "", st.tool_dim),
         }
+        tool_hdr.hit = { kind = "steps", step_idx = s_idx }
+        lines[#lines + 1] = tool_hdr
         if e.text and e.text ~= "" then
           local wrapped = ui.wrap_lines(e.text, col_width - 6)
           local cap = math.min(#wrapped, 12)
@@ -744,11 +918,13 @@ function M.build_chat_lines(opts)
         lines[#lines + 1] = empty_line()
       elseif detail_level >= 2 and e.isError then
         local msg = (e.text or ""):gsub("%s+", " "):sub(1, math.max(20, col_width - 16))
-        lines[#lines + 1] = {
+        local err_line = {
           seg("  ✕ ", st.tool_err),
           seg(e.toolName or "tool", st.tool_name),
           seg(" failed: " .. msg, st.err),
         }
+        err_line.hit = { kind = "steps", step_idx = s_idx }
+        lines[#lines + 1] = err_line
         lines[#lines + 1] = empty_line()
       end
       i = i + 1
@@ -1131,6 +1307,17 @@ function View:handle_key(ev)
     return true
   end
   return false
+end
+
+function View:hit_at(rel_y)
+  local ry = math.floor(tonumber(rel_y) or 0)
+  if ry < 1 or ry > (self.visible_height or 0) then return nil end
+  local idx = (self.scroll_offset or 0) + ry
+  local line = self.lines[idx]
+  if line and type(line.hit) == "table" then
+    return line.hit
+  end
+  return nil
 end
 
 function View:plain_text()
