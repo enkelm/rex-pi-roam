@@ -278,4 +278,12 @@ function M.request(op, args, cb)
   end
 end
 
+function M.get_root()
+  return script_dir()
+end
+
+function M.get_node_bin()
+  return find_node_bin()
+end
+
 return M

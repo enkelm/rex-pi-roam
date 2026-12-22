@@ -1,13 +1,17 @@
--- Rex Lua block plugin entry point for Pi Roam.
+-- Rex Lua block plugin entry point for the 1:1 Pi Roam interface.
 -- Declared in ~/.config/rex/init.lua via rex.plugin{ name = "pi-roam", module = "rex-pi-roam.plugin" }.
 
 local bridge = require("rex-pi-roam.lib.bridge")
-local explorer = require("rex-pi-roam.lib.explorer")
-local session = require("rex-pi-roam.lib.session")
+local rail = require("rex-pi-roam.lib.rail")
+local main_view = require("rex-pi-roam.lib.main")
+local changes = require("rex-pi-roam.lib.changes")
+local info = require("rex-pi-roam.lib.info")
 local thing = require("rex-pi-roam.lib.thing")
 
 bridge.start_supervisor()
 
-explorer.register()
-session.register()
+rail.register()
+main_view.register()
+changes.register()
+info.register()
 thing.register()

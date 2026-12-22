@@ -1,68 +1,36 @@
 # rex-pi-roam
 
-Native [Rex](https://www.superlogical.com/rex) custom Lua TUI blocks (`rex.block_type` + `rex.tui`) for [Pi Roam](https://pi.dev) — browse Workspaces, Projects, Sessions, **Things**, and Inbox requests, inspect/edit Things & Markdown documents, and chat with live streaming Pi Roam agents directly inside Rex splits.
+A **1:1 terminal-themed Pi Roam client living natively inside [Rex](https://www.superlogical.com/rex)** using Rex's custom Lua blocks (`rex.block_type` + `rex.tui`) paired with real native Rex terminals (`com.superlogical.terminal.shell`) and file browsers (`com.superlogical.fs.browser`), backed directly by your local Pi Roam server over Chord WebSocket RPC.
+
+- **Always inherits your Rex terminal theme** (strictly semantic ANSI styles — zero hardcoded RGB colors, adapts seamlessly to light & dark Rex themes).
+- **Native Rex primitives where they shine**:
+  - Pi Roam session terminals open as **real Rex terminals** (`com.superlogical.terminal.shell`) attached live to Pi Roam's PTY via `/x/pi.terminals/attach/:session/:terminal` (`bridge/term-attach.mjs`), giving you full libghostty rendering, copy mode, mouse, fonts, and theme!
+  - Pi Roam Files opens Rex's **native `com.superlogical.fs.browser`** with Quick Look & drag-and-drop.
 
 ## Block Flavors
 
-| Flavor | Purpose |
+| Flavor | Role |
 | --- | --- |
-| `com.enkelm.piroam.explorer` | Workspaces/Projects/Sessions tree, Things list (local & inherited), Inbox requests, live filter, CRUD, and native Rex split launching. |
-| `com.enkelm.piroam.session` | Live streaming Pi Roam agent conversation with inline composer, steer/follow-up mode, abort, compact, and subagent switching. |
-| `com.enkelm.piroam.thing` | Inspector & editor for Pi Roam Things: Markdown docs, Instructions, interactive boolean/coding-tool switches, Inbox approval requests, and generic JSON state for any custom Thing kind. |
+| `com.enkelm.piroam.rail` | 1:1 Left Rail: `π ● default`, `+ New`, `⌕ Search`, `Pinned`, recursive Projects/Sessions tree with relative timestamps & status marks, 3-state `Things` layers (`off` → `doc` → `all`), `Archive ›`, and bottom footer (`Home`, `Inbox`, `Things`, `Settings`). |
+| `com.enkelm.piroam.main` | 1:1 Main Workspace synced with the Rail: **Chat** (centered transcript, `Start of conversation`, activity/tool detail levels 1–4, live streaming, subagents, composer box, warning banner, Model & Thinking picker, Machine/Folder picker, live context meter `X/Y`, `CH %`, `$Cost`, `+` pane menu), **Start Screen**, **Home**, **Settings**, **Inbox**, **Search**, and **Thing Editor**. |
+| `com.enkelm.piroam.changes` | Git Changes & Review Comments (`Vcs` contract): branch, changed files, unified diff viewer, add draft comments & send review to Pi. |
+| `com.enkelm.piroam.info` | Session Info / Debug inspector (`Overview`, `Trace`, `Usage`, `Data`). |
+| `com.enkelm.piroam.thing` | Standalone Thing Inspector / Editor. |
 
-## Architecture
+## Shortcuts
 
-- **Lua UI (`plugin.lua`, `lib/*.lua`)** runs inside Rex's built-in Lua block plugin host (`rex.block_type` + `rex.tui`).
-- **Chord Bridge (`bridge/bridge.mjs`)** is spawned once per plugin via `rex.exec.start` using Pi Roam's own bundled Node runtime, `@earendil-works/chord`, and `@earendil-works/pi-roam/v1` contracts (zero extra dependencies).
-- **Local Auth:** On first launch, the bridge asks Pi Roam's local `server.sock` for an owner sign-in link, exchanges it for a persistent owner token, and stores it at `~/.config/rex/pi-roam-token` (`0600`).
+### Global Rex Shortcuts
+- `Ctrl+Cmd+R` — Open full 1:1 Pi Roam workspace tab (Left Rail + Main Workspace)
+- `Ctrl+Shift+Cmd+R` — Open Pi Roam Left Rail split beside current pane
 
-## Installation
+### Left Rail (`com.enkelm.piroam.rail`)
+- `j` / `k` / `↑` / `↓` — Navigate (`Enter` / click activates & switches the Main pane; `o` opens in an extra split)
+- `n` — `+ New` Start screen · `P` — New Project · `t` — New Thing
+- `/` — Filter rail · `s` — Global Search across transcripts
+- `p` — Pin / Unpin session · `r` — Rename · `a` — Archive · `d` — Delete (with confirm)
+- `L` — Cycle 3-state Things layers (`off` → `doc` → `all`)
+- `H` — Home (or Hide/Show selected Thing) · `I` — Inbox · `S` — Settings
 
-Symlink into `~/.config/rex/rex-pi-roam` and add to `~/.config/rex/init.lua`:
-
-```lua
-require("rex-pi-roam").setup()
-```
-
-Then reload Rex:
-
-```sh
-rex config check && rex config reload
-```
-
-## Keybindings
-
-### Global Rex Shortcuts (configurable via `setup{ keys = ... }`)
-- `Ctrl+Cmd+R` — Open Pi Roam Explorer in a left split (`pi_roam_open`)
-- `Ctrl+Shift+Cmd+R` — Open Pi Roam Explorer in a new tab (`pi_roam_open_tab`)
-
-### Explorer (`com.enkelm.piroam.explorer`)
-- `j` / `k` / `↑` / `↓` — Move selection (`g` / `G` top/bottom, mouse click/double-click supported)
-- `1`–`4` / `Tab` — Switch tabs (`All`, `Places`, `Things`, `Inbox`)
-- `/` — Live filter by name or kind (`Esc` clears)
-- `Enter` / `l` — Drill into Project, or open Session / Thing / Request in a native Rex split
-- `Backspace` / `h` / `-` — Navigate to parent workspace
-- `n` — New Session here (opens chat split immediately)
-- `P` — New Project here
-- `t` — New Thing here (`doc`, `instructions`, or any kind name)
-- `r` — Rename selected Thing or Workspace
-- `H` — Toggle Hide / Disable here for selected Thing
-- `d` — Delete Thing or Archive Workspace (asks for confirmation)
-- `R` — Reconnect bridge
-- `q` — Close pane
-
-### Session Chat (`com.enkelm.piroam.session`)
-- Starts in Compose mode: type and press `Enter` to send, `Esc` for Scroll/Normal mode
-- `Ctrl+F` — Toggle `steer` vs `followUp` when busy
-- `Ctrl+C` (or `x` in Normal mode) — Abort active turn
-- `i` — Return to Compose mode
-- `j` / `k` / `PgUp` / `PgDn` — Scroll transcript
-- `c` — Compact conversation
-- `Tab` — Cycle between main and subagent conversations
-- `T` — Open this session's Things explorer in a split
-
-### Thing Inspector / Editor (`com.enkelm.piroam.thing`)
-- **Switches (`pi.prompt.*`, `pi.tools.coding`)**: `j`/`k` navigate, `Space`/`Enter` toggles live
-- **Markdown / Instructions**: `a` append, `e` edit/replace
-- **Inbox Request**: `a` approve, `x` decline, `r` custom reply
-- **All Things**: `y` copy content/JSON, `H` hide/show here, `q` close
+### Chat (`com.enkelm.piroam.main`)
+- **Compose mode** (default): `Enter` sends (`/compact` supported), `Ctrl+P` opens Model & Thinking picker, `Ctrl+N` opens `+` Add Pane menu (Files, Pi Terminal PTY, Local Shell, Changes, Session Info, Docs), `Ctrl+T` opens a live Pi Roam Terminal below, `Ctrl+F` toggles `steer`/`followUp`, `Ctrl+C` stops run, `Esc` switches to Normal/Scroll mode.
+- **Normal mode**: `i` compose, `+` add pane menu, `m` model picker, `w` change folder, `v` cycle transcript detail level (`Answers` / `Standard` / `Thinking` / `Every step`), `j/k` scroll, `Tab` switch subagent, `x` stop, `c` compact, `y` copy transcript.

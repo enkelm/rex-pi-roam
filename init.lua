@@ -1,4 +1,4 @@
--- Rex configuration module for Pi Roam custom Lua blocks.
+-- Rex configuration module for the 1:1 Pi Roam interface inside Rex.
 -- Usage in ~/.config/rex/init.lua:
 --   require("rex-pi-roam").setup()
 
@@ -12,92 +12,100 @@ function M.setup(opts)
     module = opts.module or "rex-pi-roam.plugin",
   }
 
+  -- Open a complete 1:1 Pi Roam workspace tab: Left Rail (24%) + Main Workspace (76%)
   rex.action{
     name = "pi_roam_open",
-    title = "Pi Roam: Open Explorer Split",
+    title = "Pi Roam: Open Workspace Tab",
     category = "Pi Roam",
-    keywords = "pi roam things workspaces sessions explorer",
-    description = "Open the Pi Roam Explorer & Things navigator in a split beside the focused pane.",
+    keywords = "pi roam chat things workspaces sessions app",
+    description = "Open the full 1:1 Pi Roam workspace (Left Rail + Main Chat/Start pane) in a new Rex tab.",
     args = {
-      workspace = "string?",
-      tab = "string?",
-      side = "string?",
+      mode = "string?",
+      things_mode = "string?",
       ratio = "number?",
     },
     run = function(ctx, args)
-      if not ctx.session_id or not ctx.block_id then
-        error("Focus a pane before opening Pi Roam.", 0)
-      end
-      local options = {}
-      if args and args.workspace and args.workspace ~= "" then options.workspace = args.workspace end
-      if args and args.tab and args.tab ~= "" then options.tab = args.tab end
-      local res, err = rex.session.new_split{
-        session_id = ctx.session_id,
-        anchor_id = ctx.block_id,
-        direction = "horizontal",
-        side = (args and args.side) or "before",
-        ratio = (args and args.ratio) or 0.34,
-        focus = true,
-        layout = rex.layout.block{
-          flavor = "com.enkelm.piroam.explorer",
-          label = "Pi Roam",
-          options = options,
-        },
-      }
-      if not res then error(err or "Could not open Pi Roam Explorer.", 0) end
-      return res
-    end,
-  }
-
-  rex.action{
-    name = "pi_roam_open_tab",
-    title = "Pi Roam: Open in New Tab",
-    category = "Pi Roam",
-    keywords = "pi roam tab workspace things sessions",
-    description = "Open the Pi Roam Explorer in a new tab of the current session.",
-    args = {
-      workspace = "string?",
-      tab = "string?",
-    },
-    run = function(ctx, args)
       if not ctx.session_id then
-        error("Focus a session before opening a Pi Roam tab.", 0)
+        error("Focus a session before opening Pi Roam.", 0)
       end
-      local options = {}
-      if args and args.workspace and args.workspace ~= "" then options.workspace = args.workspace end
-      if args and args.tab and args.tab ~= "" then options.tab = args.tab end
+      local rail_opts = {}
+      if args and args.things_mode then rail_opts.things_mode = args.things_mode end
+      local main_opts = { mode = (args and args.mode) or "start" }
       local res, err = rex.session.new_window{
         session_id = ctx.session_id,
         label = "Pi Roam",
         focus = true,
-        layout = rex.layout.block{
-          flavor = "com.enkelm.piroam.explorer",
-          label = "Pi Roam",
-          options = options,
+        layout = rex.layout.horizontal{
+          ratio = (args and args.ratio) or 0.24,
+          before = rex.layout.block{
+            flavor = "com.enkelm.piroam.rail",
+            label = "Pi Roam",
+            options = rail_opts,
+          },
+          after = rex.layout.block{
+            flavor = "com.enkelm.piroam.main",
+            label = "Chat",
+            options = main_opts,
+          },
         },
       }
-      if not res then error(err or "Could not open Pi Roam tab.", 0) end
+      if not res then error(err or "Could not open Pi Roam workspace.", 0) end
+      return res
+    end,
+  }
+
+  -- Open just the Left Rail beside your current pane
+  rex.action{
+    name = "pi_roam_rail_split",
+    title = "Pi Roam: Open Rail Split",
+    category = "Pi Roam",
+    keywords = "pi roam rail sidebar split things",
+    description = "Open the Pi Roam Left Rail in a split beside the focused pane.",
+    args = {
+      things_mode = "string?",
+      ratio = "number?",
+    },
+    run = function(ctx, args)
+      if not ctx.session_id or not ctx.block_id then
+        error("Focus a pane before opening Pi Roam Rail.", 0)
+      end
+      local rail_opts = {}
+      if args and args.things_mode then rail_opts.things_mode = args.things_mode end
+      local res, err = rex.session.new_split{
+        session_id = ctx.session_id,
+        anchor_id = ctx.block_id,
+        direction = "horizontal",
+        side = "before",
+        ratio = (args and args.ratio) or 0.24,
+        focus = true,
+        layout = rex.layout.block{
+          flavor = "com.enkelm.piroam.rail",
+          label = "Pi Roam",
+          options = rail_opts,
+        },
+      }
+      if not res then error(err or "Could not open Pi Roam Rail.", 0) end
       return res
     end,
   }
 
   rex.action{
     name = "pi_roam_things",
-    title = "Pi Roam: Browse Things",
+    title = "Pi Roam: Open with Things Expanded",
     category = "Pi Roam",
-    keywords = "pi roam things browse inspect",
-    description = "Open the Pi Roam Explorer directly on the Things tab.",
-    run = function(ctx)
-      return rex.invoke("pi_roam_open", { tab = "things" })
+    keywords = "pi roam things browse settings",
+    description = "Open Pi Roam with the Things layer enabled and Global Settings visible.",
+    run = function()
+      return rex.invoke("pi_roam_open", { mode = "settings", things_mode = "all" })
     end,
   }
 
   local keys = opts.keys
   if keys ~= false then
     local open_key = (type(keys) == "table" and keys.open ~= nil) and keys.open or "ctrl+cmd+r"
-    local tab_key = (type(keys) == "table" and keys.tab ~= nil) and keys.tab or "ctrl+shift+cmd+r"
+    local split_key = (type(keys) == "table" and keys.split ~= nil) and keys.split or "ctrl+shift+cmd+r"
     if open_key then rex.bind(open_key, "pi_roam_open") end
-    if tab_key then rex.bind(tab_key, "pi_roam_open_tab") end
+    if split_key then rex.bind(split_key, "pi_roam_rail_split") end
   end
 end
 

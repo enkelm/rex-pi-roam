@@ -1,21 +1,16 @@
 #!/usr/bin/env node
-// Pi Roam <-> Rex Custom Lua Block NDJSON Bridge
-// Uses Pi Roam's bundled Node runtime, @earendil-works/chord, and @earendil-works/pi-roam/v1 contracts.
+// Pi Roam <-> Rex 1:1 Custom Lua Block NDJSON Bridge
+// Powers the full Pi Roam interface inside Rex over live Chord WebSocket RPCs.
 
-import fs from "node:fs";
-import fsp from "node:fs/promises";
-import net from "node:net";
-import os from "node:os";
-import path from "node:path";
 import crypto from "node:crypto";
 import readline from "node:readline";
-import { pathToFileURL } from "node:url";
-
-const HOME = os.homedir();
-const PI_SUPPORT_DIR = process.env.PI_ROAM_SUPPORT_DIR || path.join(HOME, "Library", "Application Support", "Pi");
-const PI_INSTANCE = process.env.PI_ROAM_INSTANCE || "default";
-const INSTANCE_DIR = path.join(PI_SUPPORT_DIR, "pis", PI_INSTANCE);
-const TOKEN_FILE = process.env.PI_ROAM_TOKEN_FILE || path.join(HOME, ".config", "rex", "pi-roam-token");
+import {
+  HOME,
+  PI_INSTANCE,
+  findRuntimeNodeModules,
+  importFromRuntime,
+  connectChord,
+} from "./common.mjs";
 
 function emit(obj) {
   try {
@@ -33,153 +28,6 @@ function logErr(msg) {
   }
 }
 
-function findRuntimeNodeModules() {
-  if (process.env.PI_ROAM_NODE_MODULES) return process.env.PI_ROAM_NODE_MODULES;
-  const runtimeRoot = path.join(PI_SUPPORT_DIR, "runtime");
-  if (!fs.existsSync(runtimeRoot)) {
-    throw new Error(`Pi Roam runtime directory not found at ${runtimeRoot}`);
-  }
-  const entries = fs
-    .readdirSync(runtimeRoot, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
-    .map((d) => {
-      const nm = path.join(runtimeRoot, d.name, "pi-roam", "node_modules");
-      if (!fs.existsSync(path.join(nm, "@earendil-works", "pi-roam"))) return null;
-      const st = fs.statSync(nm);
-      return { nm, mtimeMs: st.mtimeMs };
-    })
-    .filter(Boolean)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs);
-  if (entries.length === 0) {
-    throw new Error(`No @earendil-works/pi-roam runtime found under ${runtimeRoot}`);
-  }
-  return entries[0].nm;
-}
-
-async function importFromRuntime(nm, relPath) {
-  return import(pathToFileURL(path.join(nm, relPath)).href);
-}
-
-async function readPort() {
-  if (process.env.PI_ROAM_PORT) return Number(process.env.PI_ROAM_PORT);
-  try {
-    const raw = await fsp.readFile(path.join(INSTANCE_DIR, "port.json"), "utf8");
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.port === "number") return parsed.port;
-  } catch {
-    // fall back to default
-  }
-  return 8799;
-}
-
-function resolveSocketPath() {
-  const direct = path.join(INSTANCE_DIR, "server.sock");
-  if (fs.existsSync(direct)) return direct;
-  return direct;
-}
-
-function queryServerSock(payload) {
-  return new Promise((resolve, reject) => {
-    const sockPath = resolveSocketPath();
-    const conn = net.createConnection(sockPath);
-    let buf = "";
-    const timer = setTimeout(() => {
-      conn.destroy();
-      reject(new Error(`Timeout talking to ${sockPath}`));
-    }, 8000);
-    conn.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    conn.on("connect", () => {
-      conn.write(JSON.stringify(payload) + "\n");
-    });
-    conn.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
-      const nl = buf.indexOf("\n");
-      if (nl !== -1) {
-        clearTimeout(timer);
-        conn.end();
-        try {
-          resolve(JSON.parse(buf.slice(0, nl)));
-        } catch (err) {
-          reject(err);
-        }
-      }
-    });
-    conn.on("end", () => {
-      clearTimeout(timer);
-      if (buf.trim()) {
-        try {
-          resolve(JSON.parse(buf.trim()));
-        } catch (err) {
-          reject(err);
-        }
-      } else {
-        reject(new Error("Empty reply from server.sock"));
-      }
-    });
-  });
-}
-
-async function validateToken(port, token) {
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/_pi-roam/signed-in`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    return res.status === 200;
-  } catch {
-    return false;
-  }
-}
-
-async function loadOrBootstrapToken(port) {
-  try {
-    const existing = (await fsp.readFile(TOKEN_FILE, "utf8")).trim();
-    if (existing && (await validateToken(port, existing))) {
-      return existing;
-    }
-  } catch {
-    // no cached token yet
-  }
-
-  // Bootstrap owner sign-in token via local Unix socket (0700 dir)
-  const ans = await queryServerSock({ kind: "command", name: "owner-link" });
-  const link = ans?.value ?? ans?.link ?? (typeof ans === "string" ? ans : null);
-  const urlStr = typeof link === "string" ? link : link?.url || link?.link;
-  if (!urlStr || typeof urlStr !== "string") {
-    throw new Error(`Unexpected owner-link answer: ${JSON.stringify(ans)}`);
-  }
-  const hashIdx = urlStr.indexOf("#");
-  if (hashIdx === -1) {
-    throw new Error("owner-link URL missing fragment token");
-  }
-  const oneTime = urlStr.slice(hashIdx + 1).trim();
-  const res = await fetch(`http://127.0.0.1:${port}/_pi-roam/sign-in/owner/`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "User-Agent": "Rex Pi Roam/1.0 (macOS)",
-    },
-    body: JSON.stringify({ token: oneTime }),
-  });
-  if (!res.ok) {
-    throw new Error(`Owner sign-in failed with HTTP ${res.status}`);
-  }
-  const body = await res.json();
-  if (!body?.token) {
-    throw new Error("Owner sign-in response missing token");
-  }
-  await fsp.mkdir(path.dirname(TOKEN_FILE), { recursive: true, mode: 0o700 });
-  await fsp.writeFile(TOKEN_FILE, body.token + "\n", { mode: 0o600 });
-  try {
-    await fsp.chmod(TOKEN_FILE, 0o600);
-  } catch {
-    // best-effort
-  }
-  return body.token;
-}
-
 function safeClone(val) {
   try {
     return JSON.parse(JSON.stringify(val));
@@ -188,31 +36,27 @@ function safeClone(val) {
   }
 }
 
-// Helper: watch a Chord watchable (either plain state or Followed state)
-// Calls onUpdate(value) immediately and on every subsequent change.
 async function startWatch(watchable, ctx, onUpdate) {
   if (!watchable || typeof watchable.watch !== "function") {
     return { stop: async () => {}, getValue: () => undefined };
   }
   const w = await watchable.watch(ctx);
   let stopped = false;
-  const emitNow = () => {
+  const fire = () => {
     if (!stopped) onUpdate(w.value);
   };
-  emitNow();
-
-  // Chord watch handles support async iteration OR subscribe/onChange depending on version.
+  fire();
   if (typeof w.subscribe === "function") {
-    w.subscribe(() => emitNow());
+    w.subscribe(() => fire());
   } else if (typeof w[Symbol.asyncIterator] === "function") {
     (async () => {
       try {
         for await (const _ of w) {
           if (stopped) break;
-          emitNow();
+          fire();
         }
       } catch {
-        // stopped or disconnected
+        // stopped or closed
       }
     })();
   }
@@ -220,78 +64,290 @@ async function startWatch(watchable, ctx, onUpdate) {
     getValue: () => w.value,
     stop: async () => {
       stopped = true;
-      try {
-        await w.stop?.();
-      } catch {
-        // ignore
-      }
+      try { await w.stop?.(); } catch {}
     },
   };
 }
 
-function extractEntryText(entry) {
-  if (!entry || typeof entry !== "object") return null;
-  const kind = entry.kind || entry.type || "entry";
-  const role = entry.role || entry.message?.role || kind;
-  const parts = [];
-  const collectContent = (c) => {
-    if (typeof c === "string") {
-      parts.push(c);
-    } else if (Array.isArray(c)) {
-      for (const item of c) {
-        if (typeof item === "string") {
-          parts.push(item);
-        } else if (item && typeof item === "object") {
-          if (typeof item.text === "string") parts.push(item.text);
-          else if (item.type === "thinking" && typeof item.thinking === "string") {
-            parts.push(`[thinking] ${item.thinking.slice(0, 200)}`);
-          } else if (item.type === "toolCall" || item.kind === "toolCall") {
-            parts.push(`[tool:${item.name || item.toolName || "call"}]`);
-          } else if (item.type === "toolResult" || item.kind === "toolResult") {
-            parts.push(`[result:${item.name || item.toolName || ""}]`);
-          } else if (item.kind === "mention" && item.label) {
-            parts.push(`@${item.label}`);
-          }
+// Parse pi-durable EntryRecord into clean structured items for the Rex Chat UI.
+function parseEntryRecord(rec) {
+  if (!rec || typeof rec !== "object") return null;
+  const kind = rec.kind || "entry";
+  const id = rec.id;
+  const model = Array.isArray(rec.model) ? rec.model : [];
+  const data = rec.data || {};
+
+  if (kind === "pi.harness.input" || kind === "pi.user") {
+    const msg = model[0];
+    let text = "";
+    if (msg && Array.isArray(msg.content)) {
+      if (kind === "pi.harness.input") {
+        // Positional slicing: skip senderBlock (+ optional chat digest) and trailing mention expansions
+        const startIdx = data.chat ? 2 : 1;
+        const mentions = Array.isArray(data.mentions) ? data.mentions : [];
+        let mentionBlocks = 0;
+        for (const m of mentions) mentionBlocks += Number(m?.blocks || 0);
+        const endIdx = Math.max(startIdx, msg.content.length - mentionBlocks);
+        const slice = msg.content.slice(startIdx, endIdx);
+        text = slice
+          .map((p) => (typeof p === "string" ? p : p?.text || (p?.type === "image" ? "[image]" : "")))
+          .filter(Boolean)
+          .join("\n")
+          .trim();
+      } else {
+        text = msg.content
+          .map((p) => (typeof p === "string" ? p : p?.text || (p?.type === "image" ? "[image]" : "")))
+          .filter(Boolean)
+          .join("\n")
+          .trim();
+      }
+    } else if (msg && typeof msg.content === "string") {
+      text = msg.content;
+    }
+    const author = data.author || { kind: "person" };
+    return {
+      id,
+      kind,
+      role: author.kind === "agent" ? "subagent" : "user",
+      authorName: author.name || "",
+      text,
+      mentions: (data.mentions || []).map((m) => m.label).filter(Boolean),
+      timestamp: msg?.timestamp || null,
+    };
+  }
+
+  if (kind === "pi.sessions.chat") {
+    return {
+      id,
+      kind,
+      role: "chat",
+      authorName: data.author?.name || "Chat",
+      text: String(data.said || ""),
+      timestamp: data.sentAt || null,
+    };
+  }
+
+  if (kind === "pi.assistant") {
+    const msg = model[0] || {};
+    const blocks = Array.isArray(msg.content) ? msg.content : [];
+    const texts = [];
+    const thoughts = [];
+    const toolCalls = [];
+    for (const b of blocks) {
+      if (!b || typeof b !== "object") continue;
+      if (b.type === "text" && b.text) texts.push(b.text);
+      else if (b.type === "thinking" && b.thinking) thoughts.push(b.thinking);
+      else if (b.type === "toolCall") {
+        toolCalls.push({
+          id: b.id,
+          name: b.name,
+          arguments: safeClone(b.arguments),
+        });
+      }
+    }
+    return {
+      id,
+      kind,
+      role: "assistant",
+      text: texts.join("\n").trim(),
+      thinking: thoughts.join("\n").trim(),
+      toolCalls,
+      model: msg.responseModel || msg.model || "",
+      stopReason: msg.stopReason || "stop",
+      errorMessage: msg.errorMessage || "",
+      durationMs: msg.durationMs || 0,
+      timestamp: msg.timestamp || null,
+      usage: safeClone(msg.usage) || null,
+    };
+  }
+
+  if (kind === "pi.toolResult") {
+    const msg = model[0] || {};
+    const content = Array.isArray(msg.content) ? msg.content : [];
+    const outText = content
+      .map((p) => (typeof p === "string" ? p : p?.text || (p?.type === "image" ? "[image]" : "")))
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+    return {
+      id,
+      kind,
+      role: "tool",
+      toolCallId: msg.toolCallId || "",
+      toolName: msg.toolName || "tool",
+      isError: msg.isError === true,
+      durationMs: msg.durationMs || 0,
+      text: outText.slice(0, 4000),
+      timestamp: msg.timestamp || null,
+    };
+  }
+
+  if (kind === "pi.compaction" || kind === "pi.reset") {
+    return {
+      id,
+      kind,
+      role: "marker",
+      label: kind === "pi.compaction" ? "Context compacted" : "Context handed off",
+      reason: data.reason || "",
+      head: rec.head || null,
+    };
+  }
+
+  if (kind === "pi.vcs.comments") {
+    const count = data.drawn?.comments?.length || 0;
+    return {
+      id,
+      kind,
+      role: "user",
+      authorName: data.author?.name || "Review",
+      text: `[Sent ${count} review comment${count === 1 ? "" : "s"}]`,
+      timestamp: null,
+    };
+  }
+
+  return null;
+}
+
+// Compute exact Pi Roam composer footer figures: contextUsed, contextWindow, cacheHitPct, totalCost
+function computeFigures(view, activeModelChoice, providerModelsList) {
+  const docs = view?.docs || {};
+  const usageDoc = docs["pi.usage"] || {};
+  const rawEntries = Array.isArray(view?.entries) ? view.entries : [];
+
+  let totalCost = 0;
+  let totalInput = 0;
+  let totalOutput = 0;
+  let totalCacheRead = 0;
+  let totalCacheWrite = 0;
+
+  const addUsage = (u) => {
+    if (!u || typeof u !== "object") return;
+    totalInput += Number(u.input || 0);
+    totalOutput += Number(u.output || 0);
+    totalCacheRead += Number(u.cacheRead || 0);
+    totalCacheWrite += Number(u.cacheWrite || 0);
+    totalCost += Number(u.cost?.total || 0);
+  };
+
+  for (const u of Object.values(usageDoc.models || {})) addUsage(u);
+  for (const u of Object.values(usageDoc.tools || {})) addUsage(u);
+
+  let contextUsed = 0;
+  let cacheHitPct = null;
+
+  for (let i = rawEntries.length - 1; i >= 0; i--) {
+    const rec = rawEntries[i];
+    if (rec?.kind === "pi.assistant" && Array.isArray(rec.model) && rec.model[0]) {
+      const m = rec.model[0];
+      const u = m.usage;
+      if (u && cacheHitPct === null) {
+        const prompt = Number(u.input || 0) + Number(u.cacheRead || 0) + Number(u.cacheWrite || 0);
+        if (prompt > 0) {
+          cacheHitPct = Math.round((Number(u.cacheRead || 0) / prompt) * 100);
+        }
+      }
+      if (contextUsed === 0 && u && !["aborted", "error", "deferred"].includes(m.stopReason)) {
+        const tot =
+          Number(u.totalTokens || 0) ||
+          Number(u.input || 0) + Number(u.output || 0) + Number(u.cacheRead || 0) + Number(u.cacheWrite || 0);
+        if (tot > 0) contextUsed = tot;
+      }
+      if (cacheHitPct !== null && contextUsed > 0) break;
+    }
+    if (rec?.head !== undefined && contextUsed === 0) break;
+  }
+
+  let contextWindow = 0;
+  if (activeModelChoice && Array.isArray(providerModelsList)) {
+    for (const p of providerModelsList) {
+      if (p.provider === activeModelChoice.provider) {
+        const found = (p.models || []).find((m) => m.model === activeModelChoice.model);
+        if (found && found.contextWindow) {
+          contextWindow = found.contextWindow;
+          break;
         }
       }
     }
-  };
-  if (entry.message) {
-    collectContent(entry.message.content ?? entry.message.parts ?? entry.message.text);
-  } else if (entry.parts) {
-    collectContent(entry.parts);
-  } else if (entry.content !== undefined) {
-    collectContent(entry.content);
-  } else if (typeof entry.text === "string") {
-    parts.push(entry.text);
-  } else if (typeof entry.summary === "string") {
-    parts.push(entry.summary);
   }
+
   return {
-    id: entry.id ?? entry.entry ?? null,
-    kind,
-    role,
-    text: parts.join("\n").trim(),
-    timestamp: entry.timestamp ?? entry.at ?? entry.createdAt ?? null,
+    contextUsed,
+    contextWindow,
+    cacheHitPct,
+    totalCost,
+    totalInput,
+    totalOutput,
+    totalCacheRead,
+    totalCacheWrite,
+  };
+}
+
+function summarizeLive(view) {
+  const live = view?.docs?.["pi.live"] || {};
+  const inbox = view?.docs?.["pi.inbox"] || {};
+  const busy = Boolean(live.run);
+  let streamingText = "";
+  let streamingThinking = "";
+  const streamingCalls = [];
+  const genMsg = live.generation?.message;
+  if (genMsg && Array.isArray(genMsg.content)) {
+    for (const b of genMsg.content) {
+      if (b?.type === "text" && b.text) streamingText += b.text;
+      else if (b?.type === "thinking" && b.thinking) streamingThinking += b.thinking;
+      else if (b?.type === "toolCall") streamingCalls.push({ id: b.id, name: b.name });
+    }
+  }
+  const activeTools = (live.tools || []).map((t) => ({
+    callId: t.callId,
+    name: t.name,
+    status: t.status,
+    output: typeof t.output === "string" ? t.output.slice(-600) : "",
+  }));
+  const queued = (inbox.items || [])
+    .filter((it) => it && (it.mode === "steer" || it.mode === "followUp"))
+    .map((it) => ({
+      id: it.id,
+      mode: it.mode,
+      text:
+        typeof it.content === "string"
+          ? it.content
+          : Array.isArray(it.content)
+            ? it.content.map((p) => p?.text || "").join(" ").trim()
+            : "",
+    }));
+
+  return {
+    busy,
+    turns: live.run?.turns || 0,
+    compacting: Array.isArray(live.compactions) && live.compactions.length > 0,
+    runFailure: safeClone(live.runFailure) || null,
+    compactionFailure: safeClone(live.compactionFailure) || null,
+    streamingText,
+    streamingThinking,
+    streamingCalls,
+    streamingTimestamp: genMsg?.timestamp || null,
+    activeTools,
+    queued,
   };
 }
 
 async function main() {
   const nm = findRuntimeNodeModules();
-  const chord = await importFromRuntime(nm, "@earendil-works/chord/dist/index.js");
-  const wsLinkMod = await importFromRuntime(nm, "@earendil-works/chord/dist/link/websocket.js");
-  const wsPkg = await importFromRuntime(nm, "ws/wrapper.mjs");
-  const WebSocket = wsPkg.default || wsPkg.WebSocket || wsPkg;
 
   const v1 = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/src/api/v1/index.js");
   const sessions = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/sessions/contract.js");
   const md = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/markdown-documents/contract.js");
   const prompt = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/prompt/contract.js");
   const tools = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/tools/contract.js");
-  const coding = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/coding/contract.js");
   const vcs = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/vcs/contract.js");
-  const terminals = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/terminals/contract.js");
+  const terminalsMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/terminals/contract.js");
+  const terminalsOwn = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/terminals/own.js").catch(() => ({}));
   const control = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/control/contract.js");
+  const providers = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/providers/contract.js");
+  const providersOwn = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/providers/own.js").catch(() => ({}));
+  const environments = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/environments/contract.js");
+  const searchMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/search/contract.js").catch(() => ({}));
+  const sessionsOwn = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/sessions/own.js").catch(() => ({}));
 
   const {
     Workspace,
@@ -300,9 +356,11 @@ async function main() {
     RequestInbox,
     Request,
     Me,
-    RolePlaces,
+    ArchivedList,
+    SelectionList,
+    MyMarks,
     PI_WORKSPACE,
-    BACKGROUND_CONTEXT,
+    BACKGROUND_CONTEXT: ctx,
   } = v1;
 
   const KIND_CONTRACTS = {
@@ -315,27 +373,73 @@ async function main() {
     "pi.sessions.defaults": sessions.SessionDefaultsKind,
     "pi.sessions.agent": sessions.AgentKind,
     "pi.vcs.tools": vcs.ReviewToolsKind,
-    "pi.terminals.tools": terminals.TerminalToolsKind,
+    "pi.terminals.tools": terminalsMod.TerminalToolsKind,
     "pi.control.tools": control.PluginToolsKind,
   };
 
   let client = null;
-  let port = await readPort();
+  let port = 8799;
   let meInfo = null;
   let kindsSnapshot = null;
   let inboxSnapshot = [];
   let connected = false;
   let reconnectTimer = null;
 
-  const subs = new Map(); // subId -> { stop: () => Promise<void>, type, args }
+  const subs = new Map(); // subId -> { type, args, stop, push, extra }
 
-  function contractOf(kindOrContract) {
-    return kindOrContract?.contract || kindOrContract;
+  function contractOf(c) {
+    return c?.contract || c;
   }
 
-  async function holdAndGet(contractOrKind, params) {
-    const c = contractOf(contractOrKind);
-    return client.get(c, params, BACKGROUND_CONTEXT);
+  async function holdAndGet(c, params) {
+    return client.get(contractOf(c), params, ctx);
+  }
+
+  // Helper: fetch all available models for a workspace via SessionModels + ModelProviderModels
+  async function loadProviderModels(workspace, agents = "own") {
+    if (!providers.SessionModels || !providersOwn.ModelProviderModels) return [];
+    const smRef = await holdAndGet(providers.SessionModels, { workspace, agents });
+    try {
+      const listedW = await smRef.listed.watch(ctx);
+      const listed = listedW.value?.rows || listedW.value || [];
+      await listedW.stop?.();
+
+      const out = [];
+      for (const row of listed) {
+        try {
+          const pmRef = await holdAndGet(providersOwn.ModelProviderModels, { provider: row.provider });
+          const mw = await pmRef.models.watch(ctx);
+          const models = safeClone(mw.value?.rows || mw.value || []) || [];
+          const providerName = pmRef.providerName?.value || row.name || row.provider;
+          await mw.stop?.();
+          pmRef.release?.();
+          out.push({
+            provider: row.provider,
+            name: row.name || providerName,
+            providerName,
+            models,
+          });
+        } catch (err) {
+          logErr(`ModelProviderModels(${row.provider}): ${err?.message || err}`);
+        }
+      }
+      return out;
+    } finally {
+      smRef.release?.();
+    }
+  }
+
+  async function loadMachines(workspace) {
+    if (!environments.Machines) return [];
+    const ref = await holdAndGet(environments.Machines, { workspace });
+    try {
+      const w = await ref.machines.watch(ctx);
+      const rows = safeClone(w.value?.rows || w.value || []) || [];
+      await w.stop?.();
+      return rows;
+    } finally {
+      ref.release?.();
+    }
   }
 
   async function connect() {
@@ -344,88 +448,63 @@ async function main() {
       reconnectTimer = null;
     }
     try {
-      port = await readPort();
-      const token = await loadOrBootstrapToken(port);
-      const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-
-      await new Promise((resolve, reject) => {
-        const onOpen = () => {
-          cleanup();
-          resolve();
-        };
-        const onErr = (err) => {
-          cleanup();
-          reject(err);
-        };
-        const cleanup = () => {
-          socket.off("open", onOpen);
-          socket.off("error", onErr);
-        };
-        socket.on("open", onOpen);
-        socket.on("error", onErr);
-      });
-
-      const host = chord.createHost({
+      const res = await connectChord(nm, {
         onError: (err) => logErr(`chord host error: ${err?.message || JSON.stringify(err)}`),
+        onClose: () => {
+          if (client === res.host) {
+            connected = false;
+            emit({ event: "status", connected: false, port, instance: PI_INSTANCE, error: "Disconnected; reconnecting…" });
+            scheduleReconnect();
+          }
+        },
       });
-      host.connect(wsLinkMod.webSocketLink(socket), { principal: { kind: "server" } }, BACKGROUND_CONTEXT);
-      await host.load([], BACKGROUND_CONTEXT);
-
-      client = host;
+      client = res.host;
+      port = res.port;
       connected = true;
 
-      socket.on("close", () => {
-        if (client === host) {
-          connected = false;
-          emit({ event: "status", connected: false, port, error: "Disconnected from Pi Roam; reconnecting…" });
-          scheduleReconnect();
-        }
-      });
-
-      // Prime Me + ThingKindsView + RequestInbox globally
+      // Global Me
       const meRef = await holdAndGet(Me, {});
       meInfo = safeClone(meRef.me?.value ?? meRef.person?.value ?? meRef.info?.value ?? null);
       if (!meInfo) {
-        // inspect all enumerable state keys on meRef
         const obj = {};
         for (const k of Object.keys(meRef)) {
-          if (meRef[k] && typeof meRef[k] === "object" && "value" in meRef[k]) {
-            obj[k] = meRef[k].value;
-          }
+          if (meRef[k] && typeof meRef[k] === "object" && "value" in meRef[k]) obj[k] = meRef[k].value;
         }
         meInfo = safeClone(obj);
       }
 
+      // Global ThingKindsView
       const kindsRef = await holdAndGet(ThingKindsView, {});
-      await startWatch(kindsRef.kinds, BACKGROUND_CONTEXT, (val) => {
+      await startWatch(kindsRef.kinds, ctx, (val) => {
         kindsSnapshot = safeClone(val);
-        broadcastKinds();
+        for (const entry of subs.values()) {
+          if (entry.type === "rail" && entry.push) entry.push();
+        }
       });
 
+      // Global RequestInbox
       const inboxRef = await holdAndGet(RequestInbox, {});
-      const inboxWatchable = inboxRef.requests || inboxRef.list || inboxRef.inbox || inboxRef.open;
-      if (inboxWatchable) {
-        await startWatch(inboxWatchable, BACKGROUND_CONTEXT, (val) => {
+      const inboxW = inboxRef.requests || inboxRef.list || inboxRef.inbox || inboxRef.open;
+      if (inboxW) {
+        await startWatch(inboxW, ctx, (val) => {
           const rows = Array.isArray(val) ? val : val?.rows || val?.items || [];
           inboxSnapshot = safeClone(rows) || [];
           emit({ event: "inbox", requests: inboxSnapshot });
+          for (const entry of subs.values()) {
+            if (entry.type === "rail" && entry.push) entry.push();
+          }
         });
       }
 
-      emit({ event: "status", connected: true, port, me: meInfo });
+      emit({ event: "status", connected: true, port, instance: PI_INSTANCE, me: meInfo });
 
-      // Re-attach existing subscriptions after reconnect
       for (const [subId, entry] of [...subs.entries()]) {
-        try {
-          await entry.stop();
-        } catch {}
+        try { await entry.stop(); } catch {}
         await attachSub(subId, entry.type, entry.args);
       }
     } catch (err) {
       connected = false;
-      emit({ event: "status", connected: false, port, error: String(err?.message || err) });
+      emit({ event: "status", connected: false, port, instance: PI_INSTANCE, error: String(err?.message || err) });
       scheduleReconnect();
     }
   }
@@ -438,112 +517,190 @@ async function main() {
     }, 3000);
   }
 
-  function broadcastKinds() {
-    for (const [subId, entry] of subs.entries()) {
-      if (entry.type === "explorer" && entry.push) entry.push();
-    }
-  }
-
-  async function attachSub(subId, type, args) {
+  async function attachSub(subId, type, args = {}) {
     if (subs.has(subId)) {
       await subs.get(subId).stop();
       subs.delete(subId);
     }
     const entry = { type, args, stop: async () => {}, push: null };
     subs.set(subId, entry);
-
     if (!connected || !client) return;
 
-    if (type === "explorer") {
-      const workspace = args?.workspace ?? PI_WORKSPACE;
-      const wsRef = await holdAndGet(Workspace, { workspace });
-      const listRef = await holdAndGet(ThingsList, { workspace, kind: "", from: "" });
-
-      let wsInfo = safeClone(wsRef.info?.value ?? null);
-      let wsMakes = safeClone(wsRef.makes?.value ?? []);
-      let wsChildren = [];
-      let wsThings = [];
+    // 1. RAIL subscription: Root + expanded Projects + Pinned + Archive + Inbox + Global Models/Machines
+    if (type === "rail") {
+      const wsWatchers = new Map(); // wsId -> { stop, data: { info, children, things, makes } }
+      let pinnedRows = [];
+      let archivedRows = [];
+      let globalModels = [];
+      let globalMachines = [];
+      const topWatches = [];
+      const topRefs = [];
       let debounce = null;
 
       const pushNow = () => {
         if (debounce) clearTimeout(debounce);
         debounce = setTimeout(() => {
           debounce = null;
+          const workspaces = {};
+          for (const [id, w] of wsWatchers.entries()) {
+            workspaces[id] = w.data;
+          }
           emit({
-            event: "explorer",
+            event: "rail",
             sub: subId,
             data: {
-              workspace,
-              info: wsInfo,
-              makes: wsMakes,
-              children: wsChildren,
-              things: wsThings,
-              kinds: kindsSnapshot,
-              inbox: inboxSnapshot,
+              instance: PI_INSTANCE,
+              port,
               me: meInfo,
+              pinned: pinnedRows,
+              archived: archivedRows,
+              workspaces,
+              inbox: inboxSnapshot,
+              models: globalModels,
+              machines: globalMachines,
             },
           });
-        }, 30);
+        }, 40);
       };
       entry.push = pushNow;
 
-      const watches = [];
-      if (wsRef.info) {
-        watches.push(await startWatch(wsRef.info, BACKGROUND_CONTEXT, (v) => { wsInfo = safeClone(v); pushNow(); }));
-      }
-      if (wsRef.makes) {
-        watches.push(await startWatch(wsRef.makes, BACKGROUND_CONTEXT, (v) => { wsMakes = safeClone(v) || []; pushNow(); }));
-      }
-      if (wsRef.children) {
-        watches.push(await startWatch(wsRef.children, BACKGROUND_CONTEXT, (v) => {
-          wsChildren = safeClone(v?.rows ?? v ?? []) || [];
+      let loadedGlobalExtras = false;
+      const loadGlobalExtras = (rootWsId) => {
+        if (loadedGlobalExtras || !rootWsId) return;
+        loadedGlobalExtras = true;
+        loadProviderModels(rootWsId, "new").then((m) => { globalModels = m; pushNow(); }).catch(() => {});
+        loadMachines(rootWsId).then((m) => { globalMachines = m; pushNow(); }).catch(() => {});
+      };
+
+      const watchWorkspace = async (wsId) => {
+        if (wsWatchers.has(wsId)) return;
+        const data = { workspace: wsId, info: null, children: [], things: [], makes: [] };
+        const localWatches = [];
+        const wsRef = await holdAndGet(Workspace, { workspace: wsId });
+        const listRef = await holdAndGet(ThingsList, { workspace: wsId, kind: "", from: "" });
+        wsWatchers.set(wsId, {
+          data,
+          stop: async () => {
+            for (const w of localWatches) await w.stop();
+            try { wsRef.release?.(); } catch {}
+            try { listRef.release?.(); } catch {}
+          },
+        });
+        if (wsRef.info) localWatches.push(await startWatch(wsRef.info, ctx, (v) => {
+          data.info = safeClone(v);
+          if (wsId === PI_WORKSPACE && data.info?.workspace) loadGlobalExtras(data.info.workspace);
           pushNow();
         }));
-      }
-      if (listRef.list) {
-        watches.push(await startWatch(listRef.list, BACKGROUND_CONTEXT, (v) => {
-          wsThings = safeClone(v?.rows ?? v ?? []) || [];
-          pushNow();
-        }));
+        if (wsRef.makes) localWatches.push(await startWatch(wsRef.makes, ctx, (v) => { data.makes = safeClone(v) || []; pushNow(); }));
+        if (wsRef.children) localWatches.push(await startWatch(wsRef.children, ctx, (v) => { data.children = safeClone(v?.rows ?? v ?? []) || []; pushNow(); }));
+        if (listRef.list) localWatches.push(await startWatch(listRef.list, ctx, (v) => { data.things = safeClone(v?.rows ?? v ?? []) || []; pushNow(); }));
+      };
+
+      const syncExpanded = async (expandedIds = []) => {
+        const list = Array.isArray(expandedIds) ? expandedIds : [];
+        const wanted = new Set([PI_WORKSPACE, ...list]);
+        for (const [id, w] of [...wsWatchers.entries()]) {
+          if (!wanted.has(id)) {
+            await w.stop();
+            wsWatchers.delete(id);
+          }
+        }
+        for (const id of wanted) {
+          try { await watchWorkspace(id); } catch (err) { logErr(`watchWorkspace(${id}): ${err?.message || err}`); }
+        }
+        pushNow();
+      };
+      entry.syncExpanded = syncExpanded;
+
+      // Watch Pinned sessions
+      if (SelectionList) {
+        try {
+          const pinRef = await holdAndGet(SelectionList, {
+            screen: `rex-${subId}`,
+            selection: "pi.coding.pinned-sessions",
+            workspace: PI_WORKSPACE,
+          });
+          topRefs.push(pinRef);
+          if (pinRef.list) {
+            topWatches.push(await startWatch(pinRef.list, ctx, (v) => {
+              pinnedRows = safeClone(v?.rows ?? v ?? []) || [];
+              pushNow();
+            }));
+          }
+        } catch (err) {
+          logErr(`SelectionList(pinned): ${err?.message || err}`);
+        }
       }
 
-      pushNow();
+      // Watch Archived workspaces
+      if (ArchivedList) {
+        try {
+          const archRef = await holdAndGet(ArchivedList, { workspace: PI_WORKSPACE, screen: `rex-${subId}` });
+          topRefs.push(archRef);
+          if (archRef.list) {
+            topWatches.push(await startWatch(archRef.list, ctx, (v) => {
+              archivedRows = safeClone(v?.rows ?? v ?? []) || [];
+              pushNow();
+            }));
+          }
+        } catch (err) {
+          logErr(`ArchivedList: ${err?.message || err}`);
+        }
+      }
+
+      await syncExpanded(args.expanded || []);
+
+      // Load global models + machines in background
+      loadProviderModels(PI_WORKSPACE, "new").then((m) => { globalModels = m; pushNow(); }).catch(() => {});
+      loadMachines(PI_WORKSPACE).then((m) => { globalMachines = m; pushNow(); }).catch(() => {});
+
       entry.stop = async () => {
         if (debounce) clearTimeout(debounce);
-        for (const w of watches) await w.stop();
-        try { wsRef.release?.(); } catch {}
-        try { listRef.release?.(); } catch {}
+        for (const w of topWatches) await w.stop();
+        for (const r of topRefs) { try { r.release?.(); } catch {} }
+        for (const w of wsWatchers.values()) await w.stop();
+        wsWatchers.clear();
       };
       return;
     }
 
+    // 2. SESSION CHAT subscription
     if (type === "session") {
-      const session = args?.session;
+      const session = args.session;
       if (!session) throw new Error("session is required");
-      let conversation = args?.conversation || "1";
+      let conversation = String(args.conversation || "1");
 
       const wsRef = await holdAndGet(Workspace, { workspace: session });
-      const agentListRef = await holdAndGet(ThingsList, {
-        workspace: session,
-        kind: "pi.sessions.agent",
-        from: "here",
-      });
+      const thingsRef = await holdAndGet(ThingsList, { workspace: session, kind: "", from: "" });
+      const watches = [];
+      let convWatches = [];
+      let agentRef = null;
+      let convRef = null;
+      let termRef = null;
 
       let wsInfo = safeClone(wsRef.info?.value ?? null);
+      let sessionThings = [];
       let conversations = [];
+      let subagents = [];
+      let sessionModel = null;
+      let sessionLocation = null;
       let convView = null;
       let convReturned = [];
       let entries = [];
-      let agentRef = null;
-      let convRef = null;
-      const watches = [];
-      let convWatches = [];
+      let providerModels = [];
+      let machines = [];
+      let termList = [];
       let debounce = null;
 
       const pushNow = () => {
         if (debounce) clearTimeout(debounce);
         debounce = setTimeout(() => {
           debounce = null;
+          const activeMeta = conversations.find((c) => String(c.conversation) === String(conversation)) || conversations[0] || null;
+          const activeModel = activeMeta?.model || sessionModel || null;
+          const activeLocation = activeMeta?.location || sessionLocation || null;
+          const figures = computeFigures(convView, activeModel, providerModels);
+          const live = summarizeLive(convView);
           emit({
             event: "session",
             sub: subId,
@@ -552,101 +709,206 @@ async function main() {
               conversation,
               info: wsInfo,
               conversations,
+              subagents,
+              model: activeModel,
+              location: activeLocation,
+              things: sessionThings,
               entries,
-              view: convView,
+              hasEarlier: Boolean(convView?.before),
+              live,
+              figures,
               returned: convReturned,
+              models: providerModels,
+              machines,
+              terminals: termList,
+              rawDocs: safeClone(convView?.docs || {}),
             },
           });
-        }, 40);
+        }, 35);
       };
 
       const attachConversation = async (convKey) => {
-        conversation = convKey || "1";
+        conversation = String(convKey || "1");
         for (const w of convWatches) await w.stop();
         convWatches = [];
         try { convRef?.release?.(); } catch {}
         convRef = await holdAndGet(sessions.AgentConversation, { session, conversation });
 
-        const refreshEntries = async () => {
-          try {
-            const page = await convRef.entries({ order: "descending", limit: 60 }, BACKGROUND_CONTEXT);
-            const rawItems = Array.isArray(page?.items) ? [...page.items].reverse() : [];
-            entries = rawItems.map(extractEntryText).filter(Boolean);
-            pushNow();
-          } catch (err) {
-            logErr(`entries(${session}/${conversation}): ${err?.message || err}`);
-          }
-        };
-
         if (convRef.view) {
-          convWatches.push(await startWatch(convRef.view, BACKGROUND_CONTEXT, (v) => {
+          convWatches.push(await startWatch(convRef.view, ctx, (v) => {
             convView = safeClone(v);
-            refreshEntries();
+            const raw = Array.isArray(convView?.entries) ? convView.entries : [];
+            entries = raw.map(parseEntryRecord).filter(Boolean);
             pushNow();
           }));
         }
         if (convRef.returned) {
-          convWatches.push(await startWatch(convRef.returned, BACKGROUND_CONTEXT, (v) => {
+          convWatches.push(await startWatch(convRef.returned, ctx, (v) => {
             convReturned = safeClone(v) || [];
             pushNow();
           }));
         }
-        await refreshEntries();
       };
 
-      if (wsRef.info) {
-        watches.push(await startWatch(wsRef.info, BACKGROUND_CONTEXT, (v) => { wsInfo = safeClone(v); pushNow(); }));
-      }
-      if (agentListRef.list) {
-        const w = await startWatch(agentListRef.list, BACKGROUND_CONTEXT, async (v) => {
+      if (wsRef.info) watches.push(await startWatch(wsRef.info, ctx, (v) => { wsInfo = safeClone(v); pushNow(); }));
+      if (thingsRef.list) {
+        watches.push(await startWatch(thingsRef.list, ctx, async (v) => {
           const rows = v?.rows ?? v ?? [];
-          const agentRow = rows[0];
+          sessionThings = safeClone(rows) || [];
+          const agentRow = rows.find((r) => r.kind === "pi.sessions.agent");
           if (agentRow && !agentRef) {
             try {
               agentRef = await holdAndGet(sessions.AgentKind, { workspace: session, thing: agentRow.thing });
               if (agentRef.conversations) {
-                watches.push(await startWatch(agentRef.conversations, BACKGROUND_CONTEXT, (cv) => {
+                watches.push(await startWatch(agentRef.conversations, ctx, (cv) => {
                   conversations = safeClone(cv?.rows ?? cv ?? []) || [];
                   pushNow();
                 }));
               }
-              const mainConv = args?.conversation || agentRef.main?.value || "1";
+              if (agentRef.subagents) {
+                watches.push(await startWatch(agentRef.subagents, ctx, (sv) => {
+                  subagents = safeClone(sv?.rows ?? sv ?? []) || [];
+                  pushNow();
+                }));
+              }
+              if (agentRef.model) {
+                watches.push(await startWatch(agentRef.model, ctx, (mv) => { sessionModel = safeClone(mv); pushNow(); }));
+              }
+              if (agentRef.location) {
+                watches.push(await startWatch(agentRef.location, ctx, (lv) => { sessionLocation = safeClone(lv); pushNow(); }));
+              }
+              const mainConv = args.conversation || agentRef.main?.value || "1";
               await attachConversation(String(mainConv));
             } catch (err) {
-              logErr(`AgentKind attach: ${err?.message || err}`);
+              logErr(`AgentKind(${session}): ${err?.message || err}`);
               await attachConversation(conversation);
             }
           } else if (!agentRow && !convRef) {
             await attachConversation(conversation);
           }
-        });
-        watches.push(w);
+          pushNow();
+        }));
       }
 
-      entry.convRefGetter = () => convRef;
-      entry.switchConversation = attachConversation;
+      // Watch session terminals
+      if (terminalsOwn.Terminals) {
+        try {
+          termRef = await holdAndGet(terminalsOwn.Terminals, { session });
+          if (termRef.terminals) {
+            watches.push(await startWatch(termRef.terminals, ctx, (tv) => {
+              termList = safeClone(tv?.rows ?? tv ?? []) || [];
+              pushNow();
+            }));
+          }
+        } catch (err) {
+          logErr(`Terminals(${session}): ${err?.message || err}`);
+        }
+      }
+
+      // Load models & machines for this session
+      loadProviderModels(session, "own").then((m) => { providerModels = m; pushNow(); }).catch(() => {});
+      loadMachines(session).then((m) => { machines = m; pushNow(); }).catch(() => {});
+
       entry.stop = async () => {
         if (debounce) clearTimeout(debounce);
         for (const w of convWatches) await w.stop();
         for (const w of watches) await w.stop();
         try { convRef?.release?.(); } catch {}
         try { agentRef?.release?.(); } catch {}
+        try { termRef?.release?.(); } catch {}
         try { wsRef.release?.(); } catch {}
-        try { agentListRef.release?.(); } catch {}
+        try { thingsRef.release?.(); } catch {}
       };
       return;
     }
 
+    // 3. VCS / CHANGES subscription
+    if (type === "vcs") {
+      const session = args.session;
+      const location = args.location; // { machine, folder }
+      if (!session) throw new Error("session is required");
+      const vcsRef = await holdAndGet(vcs.Vcs, { session });
+      const watches = [];
+      let comments = [];
+      let stack = null;
+      let files = [];
+      let range = null;
+      let vcsError = null;
+      let debounce = null;
+
+      const pushNow = () => {
+        if (debounce) clearTimeout(debounce);
+        debounce = setTimeout(() => {
+          debounce = null;
+          emit({
+            event: "vcs",
+            sub: subId,
+            data: { session, location, stack, range, files, comments, error: vcsError },
+          });
+        }, 40);
+      };
+
+      if (vcsRef.comments) {
+        watches.push(await startWatch(vcsRef.comments, ctx, (cv) => {
+          comments = safeClone(cv?.rows ?? cv ?? []) || [];
+          pushNow();
+        }));
+      }
+
+      const refreshVcs = async () => {
+        try {
+          if (!location || !location.machine || !location.folder) {
+            vcsError = "No working folder configured for this session.";
+            pushNow();
+            return;
+          }
+          const stRes = await vcsRef.stack({ at: location }, ctx);
+          if (stRes?.kind !== "repository") {
+            stack = null;
+            files = [];
+            vcsError = "Not a Git repository.";
+            pushNow();
+            return;
+          }
+          stack = safeClone(stRes.stack);
+          vcsError = null;
+          const revs = stack?.revisions || [];
+          const working = revs.find((r) => r.kind === "working") || revs[0];
+          if (working) {
+            range = { from: working.revision, to: working.revision };
+            const fRes = await vcsRef.files({ at: location, range }, ctx);
+            files = safeClone(fRes?.files || []);
+          }
+          pushNow();
+        } catch (err) {
+          vcsError = String(err?.message || err);
+          pushNow();
+        }
+      };
+
+      entry.refresh = refreshVcs;
+      await refreshVcs();
+
+      entry.stop = async () => {
+        if (debounce) clearTimeout(debounce);
+        for (const w of watches) await w.stop();
+        try { vcsRef.release?.(); } catch {}
+      };
+      return;
+    }
+
+    // 4. THING inspector/editor subscription
     if (type === "thing") {
-      const workspace = args?.workspace ?? PI_WORKSPACE;
-      const thing = args?.thing;
-      const kind = args?.kind;
+      const workspace = args.workspace ?? PI_WORKSPACE;
+      const thing = args.thing;
+      const kind = args.kind;
       if (!thing) throw new Error("thing is required");
 
       const listRef = await holdAndGet(ThingsList, { workspace, kind: "", from: "" });
       let row = null;
       let content = {};
       let thingRef = null;
+      let models = [];
       const watches = [];
       let debounce = null;
 
@@ -657,18 +919,12 @@ async function main() {
           emit({
             event: "thing",
             sub: subId,
-            data: {
-              workspace,
-              thing,
-              kind: row?.kind || kind,
-              row,
-              content,
-            },
+            data: { workspace, thing, kind: row?.kind || kind, row, content, models },
           });
         }, 30);
       };
 
-      const attachTypedThing = async (resolvedKind, thingWorkspace) => {
+      const attachTyped = async (resolvedKind, thingWs) => {
         if (thingRef) return;
         const cDef = KIND_CONTRACTS[resolvedKind];
         if (!cDef) {
@@ -676,42 +932,39 @@ async function main() {
           return;
         }
         try {
-          thingRef = await holdAndGet(cDef, { workspace: thingWorkspace, thing });
+          thingRef = await holdAndGet(cDef, { workspace: thingWs, thing });
           if (resolvedKind === "pi.markdown-documents.document") {
             const readDoc = async () => {
               try {
-                const res = await thingRef.readText({}, BACKGROUND_CONTEXT);
+                const res = await thingRef.readText({}, ctx);
                 content = { type: "markdown", markdown: res?.markdown ?? "" };
-                pushNow();
               } catch (err) {
                 content = { type: "markdown", error: String(err?.message || err) };
-                pushNow();
               }
+              pushNow();
             };
             await readDoc();
-            if (thingRef.text) {
-              watches.push(await startWatch(thingRef.text, BACKGROUND_CONTEXT, () => { readDoc(); }));
-            }
+            if (thingRef.text) watches.push(await startWatch(thingRef.text, ctx, () => readDoc()));
           } else {
-            // Watch all state members generically
-            const readAllState = () => {
+            if (resolvedKind === "pi.sessions.defaults") {
+              loadProviderModels(thingWs || PI_WORKSPACE, "new").then((m) => { models = m; pushNow(); }).catch(() => {});
+            }
+            const readAll = () => {
               const obj = {};
               for (const k of Object.keys(thingRef)) {
                 if (k === "state" || k === "release" || k === "retry") continue;
-                const member = thingRef[k];
-                if (member && typeof member === "object" && "value" in member) {
-                  obj[k] = safeClone(member.value);
-                }
+                const m = thingRef[k];
+                if (m && typeof m === "object" && "value" in m) obj[k] = safeClone(m.value);
               }
               content = { type: "state", state: obj };
               pushNow();
             };
-            readAllState();
+            readAll();
             for (const k of Object.keys(thingRef)) {
               if (k === "state" || k === "release" || k === "retry") continue;
-              const member = thingRef[k];
-              if (member && typeof member.watch === "function") {
-                watches.push(await startWatch(member, BACKGROUND_CONTEXT, () => readAllState()));
+              const m = thingRef[k];
+              if (m && typeof m.watch === "function") {
+                watches.push(await startWatch(m, ctx, () => readAll()));
               }
             }
           }
@@ -722,12 +975,12 @@ async function main() {
       };
 
       if (listRef.list) {
-        watches.push(await startWatch(listRef.list, BACKGROUND_CONTEXT, async (v) => {
+        watches.push(await startWatch(listRef.list, ctx, async (v) => {
           const rows = v?.rows ?? v ?? [];
           row = safeClone(rows.find((r) => r.thing === thing) || null);
           const resolvedKind = row?.kind || kind;
           const thingWs = row?.from || workspace;
-          if (resolvedKind) await attachTypedThing(resolvedKind, thingWs);
+          if (resolvedKind) await attachTyped(resolvedKind, thingWs);
           pushNow();
         }));
       }
@@ -741,15 +994,14 @@ async function main() {
       return;
     }
 
+    // 5. REQUEST detail subscription
     if (type === "request") {
-      const request = args?.request;
+      const request = args.request;
       if (!request) throw new Error("request is required");
       const reqRef = await holdAndGet(Request, { request });
-      const data = await reqRef.read({}, BACKGROUND_CONTEXT);
+      const data = await reqRef.read({}, ctx);
       emit({ event: "request", sub: subId, data: safeClone(data) });
-      entry.stop = async () => {
-        try { reqRef.release?.(); } catch {}
-      };
+      entry.stop = async () => { try { reqRef.release?.(); } catch {} };
       return;
     }
   }
@@ -763,136 +1015,188 @@ async function main() {
     };
 
     try {
-      if (op === "ping") {
-        return reply(true, { connected, port, me: meInfo });
-      }
+      if (op === "ping") return reply(true, { connected, port, instance: PI_INSTANCE, me: meInfo });
       if (op === "sub") {
         await attachSub(args.sub, args.type, args);
         return reply(true, { sub: args.sub });
       }
       if (op === "unsub") {
         const existing = subs.get(args.sub);
-        if (existing) {
-          await existing.stop();
-          subs.delete(args.sub);
-        }
+        if (existing) { await existing.stop(); subs.delete(args.sub); }
         return reply(true, { unsubscribed: args.sub });
       }
+      if (op === "rail_expand") {
+        const existing = subs.get(args.sub);
+        if (existing?.syncExpanded) {
+          existing.args.expanded = args.expanded || [];
+          await existing.syncExpanded(args.expanded || []);
+        }
+        return reply(true, { ok: true });
+      }
+      if (!connected || !client) throw new Error("Not connected to Pi Roam server");
 
-      if (!connected || !client) {
-        throw new Error("Not connected to Pi Roam server");
+      if (op === "list_models") {
+        const models = await loadProviderModels(args.workspace ?? PI_WORKSPACE, args.agents || "new");
+        return reply(true, { models });
+      }
+      if (op === "list_machines") {
+        const machines = await loadMachines(args.workspace ?? PI_WORKSPACE);
+        return reply(true, { machines });
       }
 
       if (op === "make_workspace") {
         const wsRef = await holdAndGet(Workspace, { workspace: args.parent ?? PI_WORKSPACE });
         try {
-          const input = args.input ?? (args.kind === "pi.coding.project"
-            ? { folder: args.folder || HOME }
-            : {});
+          const input = args.input ?? (args.kind === "pi.coding.project" ? { folder: args.folder || HOME } : {});
           const res = await wsRef.makeWorkspace(
             { kind: args.kind || "pi.sessions.session", name: args.name, input },
-            BACKGROUND_CONTEXT,
+            ctx,
           );
           return reply(true, res);
-        } finally {
-          wsRef.release?.();
-        }
+        } finally { wsRef.release?.(); }
       }
 
       if (op === "make_thing") {
         const wsRef = await holdAndGet(Workspace, { workspace: args.workspace ?? PI_WORKSPACE });
         try {
-          const res = await wsRef.makeThing(
-            { kind: args.kind, name: args.name, input: args.input ?? {} },
-            BACKGROUND_CONTEXT,
-          );
+          const res = await wsRef.makeThing({ kind: args.kind, name: args.name, input: args.input ?? {} }, ctx);
           return reply(true, res);
-        } finally {
-          wsRef.release?.();
-        }
+        } finally { wsRef.release?.(); }
       }
 
       if (op === "rename_thing") {
         const wsRef = await holdAndGet(Workspace, { workspace: args.workspace ?? PI_WORKSPACE });
-        try {
-          await wsRef.renameThing({ thing: args.thing, name: args.name }, BACKGROUND_CONTEXT);
-          return reply(true, { ok: true });
-        } finally {
-          wsRef.release?.();
-        }
+        try { await wsRef.renameThing({ thing: args.thing, name: args.name }, ctx); return reply(true, { ok: true }); }
+        finally { wsRef.release?.(); }
       }
-
       if (op === "remove_thing") {
         const wsRef = await holdAndGet(Workspace, { workspace: args.workspace ?? PI_WORKSPACE });
-        try {
-          await wsRef.removeThing({ thing: args.thing }, BACKGROUND_CONTEXT);
-          return reply(true, { ok: true });
-        } finally {
-          wsRef.release?.();
-        }
+        try { await wsRef.removeThing({ thing: args.thing }, ctx); return reply(true, { ok: true }); }
+        finally { wsRef.release?.(); }
       }
-
       if (op === "hide_thing") {
         const wsRef = await holdAndGet(Workspace, { workspace: args.workspace ?? PI_WORKSPACE });
-        try {
-          await wsRef.hideThing({ thing: args.thing, hidden: Boolean(args.hidden) }, BACKGROUND_CONTEXT);
-          return reply(true, { ok: true });
-        } finally {
-          wsRef.release?.();
-        }
+        try { await wsRef.hideThing({ thing: args.thing, hidden: Boolean(args.hidden) }, ctx); return reply(true, { ok: true }); }
+        finally { wsRef.release?.(); }
       }
-
       if (op === "rename_workspace") {
         const wsRef = await holdAndGet(Workspace, { workspace: args.workspace });
-        try {
-          await wsRef.setName({ name: args.name }, BACKGROUND_CONTEXT);
-          return reply(true, { ok: true });
-        } finally {
-          wsRef.release?.();
-        }
+        try { await wsRef.setName({ name: args.name }, ctx); return reply(true, { ok: true }); }
+        finally { wsRef.release?.(); }
       }
-
       if (op === "archive_workspace") {
         const wsRef = await holdAndGet(Workspace, { workspace: args.parent ?? PI_WORKSPACE });
         try {
-          await wsRef.archiveWorkspace({ workspace: args.workspace }, BACKGROUND_CONTEXT);
+          const res = await wsRef.archiveWorkspace({ workspace: args.workspace, archived: args.archived !== false }, ctx);
+          return reply(true, res);
+        } finally { wsRef.release?.(); }
+      }
+      if (op === "remove_workspace") {
+        const wsRef = await holdAndGet(Workspace, { workspace: args.parent ?? PI_WORKSPACE });
+        try { await wsRef.removeWorkspace({ workspace: args.workspace }, ctx); return reply(true, { ok: true }); }
+        finally { wsRef.release?.(); }
+      }
+
+      if (op === "pin_session") {
+        const marksRef = await holdAndGet(MyMarks, {});
+        try {
+          await marksRef.set({
+            workspace: args.session,
+            row: args.session,
+            mark: "pi.coding.pinned",
+            value: Boolean(args.pinned),
+          }, ctx);
           return reply(true, { ok: true });
-        } finally {
-          wsRef.release?.();
-        }
+        } finally { marksRef.release?.(); }
+      }
+
+      if (op === "mark_read") {
+        const marksRef = await holdAndGet(MyMarks, {});
+        try {
+          await marksRef.set({
+            workspace: args.session,
+            row: args.session,
+            mark: "pi.sessions.read-at",
+            value: Number(args.at || Date.now()),
+          }, ctx);
+          return reply(true, { ok: true });
+        } finally { marksRef.release?.(); }
+      }
+
+      if (op === "set_model") {
+        const listRef = await holdAndGet(ThingsList, { workspace: args.session, kind: "pi.sessions.agent", from: "here" });
+        try {
+          const lw = await listRef.list.watch(ctx);
+          const row = (lw.value?.rows || lw.value || [])[0];
+          await lw.stop?.();
+          if (!row) throw new Error("Session agent thing not found");
+          const agentRef = await holdAndGet(sessions.AgentKind, { workspace: args.session, thing: row.thing });
+          try {
+            const payload = { model: args.model };
+            if (args.conversation) payload.conversation = String(args.conversation);
+            await agentRef.setModel(payload, ctx);
+            return reply(true, { ok: true });
+          } finally { agentRef.release?.(); }
+        } finally { listRef.release?.(); }
+      }
+
+      if (op === "set_location") {
+        const listRef = await holdAndGet(ThingsList, { workspace: args.session, kind: "pi.sessions.agent", from: "here" });
+        try {
+          const lw = await listRef.list.watch(ctx);
+          const row = (lw.value?.rows || lw.value || [])[0];
+          await lw.stop?.();
+          if (!row) throw new Error("Session agent thing not found");
+          const agentRef = await holdAndGet(sessions.AgentKind, { workspace: args.session, thing: row.thing });
+          try {
+            const payload = { location: args.location };
+            if (args.conversation) payload.conversation = String(args.conversation);
+            const res = await agentRef.moveLocation(payload, ctx);
+            return reply(true, res);
+          } finally { agentRef.release?.(); }
+        } finally { listRef.release?.(); }
+      }
+
+      if (op === "set_defaults") {
+        const ref = await holdAndGet(sessions.SessionDefaultsKind, { workspace: args.workspace, thing: args.thing });
+        try {
+          const res = await ref.setFields(args.fields || {}, ctx);
+          return reply(true, res);
+        } finally { ref.release?.(); }
+      }
+
+      if (op === "search_sessions") {
+        if (!searchMod.SessionSearch) throw new Error("SessionSearch contract unavailable");
+        const ref = await holdAndGet(searchMod.SessionSearch, {});
+        try {
+          const hits = await ref.search({ query: String(args.query || ""), limit: Number(args.limit || 30) }, ctx);
+          return reply(true, { hits });
+        } finally { ref.release?.(); }
       }
 
       if (op === "doc_write") {
         const ref = await holdAndGet(md.DocumentKind, { workspace: args.workspace ?? PI_WORKSPACE, thing: args.thing });
-        try {
-          await ref.writeText({ markdown: String(args.markdown ?? "") }, BACKGROUND_CONTEXT);
-          return reply(true, { ok: true });
-        } finally {
-          ref.release?.();
-        }
+        try { await ref.writeText({ markdown: String(args.markdown ?? "") }, ctx); return reply(true, { ok: true }); }
+        finally { ref.release?.(); }
       }
-
       if (op === "instructions_set") {
         const ref = await holdAndGet(prompt.InstructionsKind, { workspace: args.workspace ?? PI_WORKSPACE, thing: args.thing });
-        try {
-          await ref.set({ text: String(args.text ?? "") }, BACKGROUND_CONTEXT);
-          return reply(true, { ok: true });
-        } finally {
-          ref.release?.();
-        }
+        try { await ref.set({ text: String(args.text ?? "") }, ctx); return reply(true, { ok: true }); }
+        finally { ref.release?.(); }
       }
-
       if (op === "thing_set") {
         const cDef = KIND_CONTRACTS[args.kind];
         if (!cDef) throw new Error(`Unsupported set kind: ${args.kind}`);
         const ref = await holdAndGet(cDef, { workspace: args.workspace ?? PI_WORKSPACE, thing: args.thing });
         try {
+          if (args.kind === "pi.sessions.defaults" && typeof ref.setFields === "function") {
+            const res = await ref.setFields(args.patch || {}, ctx);
+            return reply(true, res);
+          }
           if (typeof ref.set !== "function") throw new Error(`${args.kind} has no set() method`);
-          await ref.set(args.patch || {}, BACKGROUND_CONTEXT);
+          await ref.set(args.patch || {}, ctx);
           return reply(true, { ok: true });
-        } finally {
-          ref.release?.();
-        }
+        } finally { ref.release?.(); }
       }
 
       if (op === "chat_submit") {
@@ -901,58 +1205,81 @@ async function main() {
           conversation: String(args.conversation || "1"),
         });
         try {
-          const res = await ref.submit(
-            {
-              parts: [String(args.text || "")],
-              whenBusy: args.whenBusy || "steer",
-              to: args.to || "agent",
-              requestId: args.requestId || crypto.randomUUID(),
-            },
-            BACKGROUND_CONTEXT,
-          );
+          const res = await ref.submit({
+            parts: [String(args.text || "")],
+            whenBusy: args.whenBusy || "steer",
+            to: args.to || "agent",
+            requestId: args.requestId || crypto.randomUUID(),
+          }, ctx);
           return reply(true, res);
-        } finally {
-          ref.release?.();
-        }
+        } finally { ref.release?.(); }
       }
-
       if (op === "chat_abort") {
         const ref = await holdAndGet(sessions.AgentConversation, {
           session: args.session,
           conversation: String(args.conversation || "1"),
         });
-        try {
-          await ref.abort({}, BACKGROUND_CONTEXT);
-          return reply(true, { ok: true });
-        } finally {
-          ref.release?.();
-        }
+        try { await ref.abort({}, ctx); return reply(true, { ok: true }); }
+        finally { ref.release?.(); }
       }
-
       if (op === "chat_compact") {
         const ref = await holdAndGet(sessions.AgentConversation, {
           session: args.session,
           conversation: String(args.conversation || "1"),
         });
         try {
-          const res = await ref.compact(
-            args.instructions ? { instructions: args.instructions } : {},
-            BACKGROUND_CONTEXT,
-          );
+          const res = await ref.compact(args.instructions ? { instructions: args.instructions } : {}, ctx);
           return reply(true, res);
-        } finally {
-          ref.release?.();
-        }
+        } finally { ref.release?.(); }
+      }
+      if (op === "chat_withdraw") {
+        const ref = await holdAndGet(sessions.AgentConversation, {
+          session: args.session,
+          conversation: String(args.conversation || "1"),
+        });
+        try {
+          const res = await ref.withdraw({ item: Number(args.item) }, ctx);
+          return reply(true, res);
+        } finally { ref.release?.(); }
       }
 
       if (op === "request_answer") {
         const ref = await holdAndGet(Request, { request: args.request });
+        try { const res = await ref.answer({ answer: args.answer }, ctx); return reply(true, res); }
+        finally { ref.release?.(); }
+      }
+
+      if (op === "vcs_patch") {
+        const ref = await holdAndGet(vcs.Vcs, { session: args.session });
         try {
-          const res = await ref.answer({ answer: args.answer }, BACKGROUND_CONTEXT);
+          const res = await ref.patch({
+            at: args.location,
+            range: args.range,
+            path: args.path,
+            previous: args.previous,
+          }, ctx);
           return reply(true, res);
-        } finally {
-          ref.release?.();
-        }
+        } finally { ref.release?.(); }
+      }
+      if (op === "vcs_comment") {
+        const ref = await holdAndGet(vcs.Vcs, { session: args.session });
+        try {
+          const res = await ref.comment({ at: args.location, anchor: args.anchor, body: args.body }, ctx);
+          return reply(true, res);
+        } finally { ref.release?.(); }
+      }
+      if (op === "vcs_send") {
+        const ref = await holdAndGet(vcs.Vcs, { session: args.session });
+        try {
+          const res = await ref.send({ requestId: crypto.randomUUID() }, ctx);
+          return reply(true, res);
+        } finally { ref.release?.(); }
+      }
+
+      if (op === "vcs_refresh") {
+        const existing = subs.get(args.sub);
+        if (existing?.refresh) await existing.refresh();
+        return reply(true, { ok: true });
       }
 
       throw new Error(`Unknown op: ${op}`);
@@ -965,18 +1292,12 @@ async function main() {
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    try {
-      const msg = JSON.parse(trimmed);
-      handleCommand(msg);
-    } catch (err) {
-      emit({ event: "error", error: `Bad JSON command: ${err?.message || err}` });
-    }
+    try { handleCommand(JSON.parse(trimmed)); }
+    catch (err) { emit({ event: "error", error: `Bad JSON command: ${err?.message || err}` }); }
   });
   rl.on("close", async () => {
-    for (const [, entry] of subs) {
-      try { await entry.stop(); } catch {}
-    }
-    try { await client?.close(BACKGROUND_CONTEXT); } catch {}
+    for (const [, entry] of subs) { try { await entry.stop(); } catch {} }
+    try { await client?.close(ctx); } catch {}
     process.exit(0);
   });
 
