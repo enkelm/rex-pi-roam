@@ -388,10 +388,20 @@ function M.open_browser_split(anchor_block_id, url, label, opts)
 
   local cmd
   if engine == "ladybird" then
+    local bridge = require("rex-pi-roam.lib.bridge")
+    local root = bridge.get_root()
+    local node_bin = bridge.get_node_bin()
     local bin = opts.bin or info.bin or LADYBIRD_APP_BIN
     local profile = tostring(opts.profile or info.profile or "rex")
     local dpr = tostring(opts.dpr or info.dpr or 1)
-    cmd = { bin, "--headless=terminal", "--profile", profile, "--device-pixel-ratio", dpr, tostring(url) }
+    cmd = {
+      node_bin,
+      root .. "/bridge/browser-open.mjs",
+      "--bin", bin,
+      "--profile", profile,
+      "--dpr", dpr,
+      "--url", tostring(url),
+    }
   elseif engine == "terminal-browser" then
     cmd = { opts.bin or info.bin or "terminal-browser", tostring(url) }
   elseif engine == "kb" then
