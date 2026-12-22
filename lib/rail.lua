@@ -45,14 +45,51 @@ local function is_active_session(ws_id)
   return t and t.mode == "chat" and t.session == ws_id
 end
 
-local function session_end_cell(row)
+local function is_row_working(row)
+  if not row then return false end
   local p = row.presence
   local att = (type(p) == "table" and p.attention) or row.attention
-  if att == "working" then return "●", ui.styles.warn_bold end
+  if att == "working" then return true end
+  local sum = row.summary
+  if type(sum) == "table" and (sum.run == "busy" or (tonumber(sum.busy) or 0) > 0) then
+    return true
+  end
+  return false
+end
+
+local function session_end_cell(row, spinner_idx)
+  if is_row_working(row) then
+    local frames = ui.SPINNER_FRAMES
+    local idx = ((spinner_idx or 1) - 1) % #frames + 1
+    return frames[idx], ui.styles.warn_bold
+  end
+  local p = row.presence
+  local att = (type(p) == "table" and p.attention) or row.attention
   if att == "needs-you" then return "•", ui.styles.accent end
   if att == "failed" then return "✕", ui.styles.err_bold end
   local touched = (type(p) == "table" and p.touchedAt) or row.touchedAt
   return ui.time_ago(touched), ui.styles.dim
+end
+
+local function stop_rail_spinner(block)
+  if block.cache.spinner_timer then
+    pcall(function() block.cache.spinner_timer:stop() end)
+    block.cache.spinner_timer = nil
+  end
+end
+
+local function sync_rail_spinner(block, any_working)
+  if any_working then
+    if not block.cache.spinner_timer then
+      block.cache.spinner_idx = block.cache.spinner_idx or 1
+      block.cache.spinner_timer = block:every(0.2, function()
+        block.cache.spinner_idx = ((block.cache.spinner_idx or 1) % #ui.SPINNER_FRAMES) + 1
+        block:redraw()
+      end)
+    end
+  else
+    stop_rail_spinner(block)
+  end
 end
 
 local function build_rail_rows(block)
@@ -76,6 +113,8 @@ local function build_rail_rows(block)
   end
 
   local rows = {}
+  local any_working = false
+  local spin_idx = block.cache.spinner_idx or 1
 
   -- Top fixed action rows matching Pi Roam screenshot
   if query == "" then
@@ -93,7 +132,8 @@ local function build_rail_rows(block)
       rows[#rows + 1] = { kind = "header", label = "Pinned", end_text = tostring(#matching_pins), style = ui.styles.dim }
       for _, p in ipairs(matching_pins) do
         local sid = p.row or p.workspace
-        local end_txt, end_st = session_end_cell(p)
+        if is_row_working(p) then any_working = true end
+        local end_txt, end_st = session_end_cell(p, spin_idx)
         rows[#rows + 1] = {
           kind = "session",
           session = sid,
@@ -160,8 +200,9 @@ local function build_rail_rows(block)
     end)
 
     for _, s in ipairs(sessions) do
+      if is_row_working(s) then any_working = true end
       if matches(s.name) then
-        local end_txt, end_st = session_end_cell(s)
+        local end_txt, end_st = session_end_cell(s, spin_idx)
         local active = is_active_session(s.workspace)
         rows[#rows + 1] = {
           kind = "session",
@@ -323,7 +364,7 @@ local function build_rail_rows(block)
   end
 
   append_level("", 0)
-  return rows
+  return rows, any_working
 end
 
 local function activate_row(block, new_split)
@@ -503,20 +544,68 @@ function M.register()
       end)
     end,
     close = function(block)
+      stop_rail_spinner(block)
       hub.unregister_rail(block.id)
       bridge.unsubscribe("rail:" .. block.id)
       bridge.off_status("rail:" .. block.id)
     end,
     on = {
+      paste = function(block, ev)
+        local txt = type(ev) == "table" and (ev.text or ev.data) or (type(ev) == "string" and ev or "")
+        if txt == "" then return end
+        txt = txt:gsub("[\r\n]+", " ")
+        block.cache.filtering = true
+        pcall(function() block.cache.filter_field:insert(txt) end)
+        block.cache.selected = 1
+        block:redraw()
+      end,
       mouse = function(block, ev)
-        if not ev or not block.cache.last_list then return end
-        if ev.action == "press" or ev.type == "press" or ev.button == "left" then
-          local ok, idx = pcall(function() return block.cache.last_list:at(ev.x, ev.y) end)
-          if ok and type(idx) == "number" and idx >= 1 then
-            local prev = block.cache.selected
-            block.cache.selected = idx
-            local r = (block.cache.rows or {})[idx]
-            if r and (r.kind == "action_new" or r.kind == "action_search" or r.kind == "archive_toggle" or prev == idx or (ev.clicks or 1) >= 2) then
+        if not ev then return end
+        local kind = ev.kind or ev.action or ev.type or ""
+        local btn = ev.button
+        if kind ~= "press" or (btn ~= nil and btn ~= "left") then return end
+
+        local x = tonumber(ev.x) or 0
+        local y = tonumber(ev.y) or 0
+
+        -- Footer icon clicks (Home, Inbox, Things toggle, Settings)
+        if block.cache.frame_h and y == block.cache.frame_h then
+          for _, hit in ipairs(block.cache.footer_hits or {}) do
+            if x >= hit.x1 and x <= hit.x2 then
+              if hit.id == "home" then
+                hub.navigate(block.id, { mode = "home", title = "Home" })
+              elseif hit.id == "inbox" then
+                hub.navigate(block.id, { mode = "inbox", title = "Inbox" })
+              elseif hit.id == "things" then
+                local cur = block.state.things_mode or "none"
+                local next_idx = 1
+                for i, m in ipairs(THINGS_MODES) do
+                  if m == cur then next_idx = (i % #THINGS_MODES) + 1 break end
+                end
+                block.state.things_mode = THINGS_MODES[next_idx]
+                set_toast(block, "Things layer: " .. block.state.things_mode)
+              elseif hit.id == "settings" then
+                local r = (block.cache.rows or {})[block.cache.selected or 1]
+                local ws, name = "", "Global"
+                if r and r.kind == "project" then ws, name = r.workspace, r.name
+                elseif r and r.kind == "session" then ws, name = r.session, r.name end
+                hub.navigate(block.id, { mode = "settings", workspace = ws, title = name .. " Settings" })
+              end
+              return
+            end
+          end
+          return
+        end
+
+        if not block.cache.last_list then return end
+        local ok, idx = pcall(function() return block.cache.last_list:at(x, y) end)
+        if ok and type(idx) == "number" and idx >= 1 then
+          local prev = block.cache.selected
+          block.cache.selected = idx
+          local r = (block.cache.rows or {})[idx]
+          if r and r.kind ~= "header" then
+            -- Single-click activates sessions, projects, things, and actions immediately!
+            if r.kind ~= "archived" or prev == idx or (ev.clicks or 1) >= 2 then
               activate_row(block, false)
             else
               block:redraw()
@@ -526,9 +615,9 @@ function M.register()
       end,
     },
     key = function(block, ev)
-      local k = ev and ev.key or ""
+      local k, ch = ui.key_match(ev)
       if block.cache.filtering then
-        if k == "escape" then
+        if ui.is_esc(ev) then
           block.cache.filtering = false
           block.cache.filter_field.text = ""
           block.cache.selected = 1
@@ -548,38 +637,38 @@ function M.register()
 
       local r = (block.cache.rows or {})[block.cache.selected or 1]
 
-      if k == "j" or k == "down" then
+      if ch == "j" or k == "down" then
         move_selection(block, 1)
-      elseif k == "k" or k == "up" then
+      elseif ch == "k" or k == "up" then
         move_selection(block, -1)
-      elseif k == "g" then
+      elseif ch == "g" then
         block.cache.selected = 1
         block:redraw()
-      elseif k == "G" then
+      elseif ch == "G" then
         block.cache.selected = math.max(1, #(block.cache.rows or {}))
         block:redraw()
-      elseif k == "enter" or k == "l" or k == "right" then
+      elseif k == "enter" or ch == "l" or k == "right" then
         activate_row(block, false)
-      elseif k == "o" then
+      elseif ch == "o" then
         activate_row(block, true)
-      elseif k == "h" or k == "left" then
+      elseif ch == "h" or k == "left" then
         if r and r.kind == "project" and r.expanded then
           block.state.expanded[r.workspace] = false
           sync_expanded(block)
           block:redraw()
         end
-      elseif k == "/" then
+      elseif ch == "/" then
         block.cache.filtering = true
         block:redraw()
-      elseif k == "n" then
+      elseif ch == "n" then
         hub.navigate(block.id, { mode = "start", title = "New Session" })
-      elseif k == "N" or k == "P" then
+      elseif ch == "N" or ch == "P" then
         prompt_new_project(block)
-      elseif k == "t" then
+      elseif ch == "t" then
         prompt_new_thing(block)
-      elseif k == "s" then
+      elseif ch == "s" then
         hub.navigate(block.id, { mode = "search", title = "Search" })
-      elseif k == "H" then
+      elseif ch == "H" then
         if r and r.kind == "thing" then
           local next_h = not (r.raw and r.raw.hidden == true)
           bridge.request("hide_thing", { workspace = r.workspace, thing = r.thing, hidden = next_h }, function(ok, err)
@@ -588,15 +677,15 @@ function M.register()
         else
           hub.navigate(block.id, { mode = "home", title = "Home" })
         end
-      elseif k == "I" then
+      elseif ch == "I" then
         hub.navigate(block.id, { mode = "inbox", title = "Inbox" })
-      elseif k == "S" then
+      elseif ch == "S" then
         local ws = ""
         local name = "Global"
         if r and r.kind == "project" then ws, name = r.workspace, r.name
         elseif r and r.kind == "session" then ws, name = r.session, r.name end
         hub.navigate(block.id, { mode = "settings", workspace = ws, title = name .. " Settings" })
-      elseif k == "L" then
+      elseif ch == "L" then
         local cur = block.state.things_mode or "none"
         local next_idx = 1
         for i, m in ipairs(THINGS_MODES) do
@@ -604,12 +693,12 @@ function M.register()
         end
         block.state.things_mode = THINGS_MODES[next_idx]
         set_toast(block, "Things layer: " .. block.state.things_mode)
-      elseif k == "p" and r and r.kind == "session" then
+      elseif ch == "p" and r and r.kind == "session" then
         local next_pin = not r.pinned
         bridge.request("pin_session", { session = r.session, pinned = next_pin }, function(ok, err)
           set_toast(block, ok and (next_pin and "Pinned" or "Unpinned") or tostring(err), not ok)
         end)
-      elseif k == "r" and r and (r.kind == "session" or r.kind == "project" or r.kind == "thing") then
+      elseif ch == "r" and r and (r.kind == "session" or r.kind == "project" or r.kind == "thing") then
         local next_name = block:input{ title = "Rename", value = r.name or "" }
         if next_name and next_name ~= "" and next_name ~= r.name then
           if r.kind == "thing" then
@@ -622,7 +711,7 @@ function M.register()
             end)
           end
         end
-      elseif k == "a" and r and (r.kind == "session" or r.kind == "project") then
+      elseif ch == "a" and r and (r.kind == "session" or r.kind == "project") then
         bridge.request("archive_workspace", {
           parent = r.parent or "",
           workspace = r.session or r.workspace,
@@ -630,7 +719,7 @@ function M.register()
         }, function(ok, err)
           set_toast(block, ok and ("Archived " .. r.name) or tostring(err), not ok)
         end)
-      elseif k == "d" or k == "D" then
+      elseif ch == "d" or ch == "D" then
         if r and r.kind == "thing" then
           if r.raw and r.raw.fixed then
             set_toast(block, "Fixed thing (use H to disable here)", true)
@@ -650,10 +739,10 @@ function M.register()
             end)
           end
         end
-      elseif k == "R" then
+      elseif ch == "R" then
         bridge.restart()
         set_toast(block, "Reconnecting…")
-      elseif k == "q" then
+      elseif ch == "q" then
         block:close()
       end
     end,
@@ -692,7 +781,10 @@ function M.register()
       end
 
       -- Rail list
-      local rows = build_rail_rows(block)
+      block.cache.frame_w = frame.width
+      block.cache.frame_h = frame.height
+      local rows, any_working = build_rail_rows(block)
+      sync_rail_spinner(block, any_working)
       block.cache.rows = rows
       if (block.cache.selected or 1) > #rows then
         block.cache.selected = math.max(1, #rows)
@@ -727,22 +819,32 @@ function M.register()
         toast_area:print(1, 1, ts(msg))
       end
 
-      -- Bottom rail icon bar
+      -- Bottom rail icon bar with recorded clickable hit regions
       ui.hline(foot:row(1), 1, st.divider)
       local fbar = foot:row(2)
       local inbox_n = #(data.inbox or bridge.inbox or {})
       local things_lbl = THINGS_LABELS[block.state.things_mode or "none"] or "off"
       fbar:print(1, 1, st.bold("π"))
       fbar:print(3, 1, st.dim("H"))
-      local right_parts = {}
-      if inbox_n > 0 then
-        right_parts[#right_parts + 1] = "📥" .. tostring(inbox_n) .. "(I)"
-      else
-        right_parts[#right_parts + 1] = "Inb(I)"
-      end
-      right_parts[#right_parts + 1] = "≡" .. things_lbl .. "(L)"
-      right_parts[#right_parts + 1] = "⚙(S)"
-      fbar:print_right(1, st.dim(table.concat(right_parts, " ")))
+
+      local hits = {
+        { id = "home", x1 = 1, x2 = 4 },
+      }
+      local inb_txt = inbox_n > 0 and ("📥" .. tostring(inbox_n) .. "(I)") or "Inb(I)"
+      local th_txt = "≡" .. things_lbl .. "(L)"
+      local set_txt = "⚙(S)"
+      local right_str = inb_txt .. " " .. th_txt .. " " .. set_txt
+      fbar:print_right(1, st.dim(right_str))
+
+      local total_w = rex.text.width(right_str)
+      local rx = math.max(5, fbar.width - total_w + 1)
+      local inb_w = rex.text.width(inb_txt)
+      local th_w = rex.text.width(th_txt)
+      local set_w = rex.text.width(set_txt)
+      hits[#hits + 1] = { id = "inbox", x1 = rx, x2 = rx + inb_w - 1 }
+      hits[#hits + 1] = { id = "things", x1 = rx + inb_w + 1, x2 = rx + inb_w + th_w }
+      hits[#hits + 1] = { id = "settings", x1 = rx + inb_w + th_w + 2, x2 = rx + inb_w + th_w + set_w + 1 }
+      block.cache.footer_hits = hits
     end,
   }
 end

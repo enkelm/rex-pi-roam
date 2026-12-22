@@ -33,10 +33,33 @@ M.styles = {
   session    = rex.tui.style{},
 }
 
+M.SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+
+function M.key_match(ev)
+  local k = ev and ev.key or ""
+  local t = ev and ev.text or ""
+  local ch = (t ~= "") and t or k
+  return k, ch
+end
+
+function M.is_esc(ev)
+  local k = ev and ev.key or ""
+  return k == "esc" or k == "escape"
+end
+
 function M.hline(frame, y, style)
   local w = frame.width
   if w <= 0 then return end
   frame:print(1, y, (style or M.styles.divider)(string.rep("─", w)))
+end
+
+function M.header(frame, left, right)
+  local top, body = frame:cut_top(2)
+  local r1 = top:row(1)
+  if left then r1:print(2, 1, left) end
+  if right then r1:print_right(1, right) end
+  M.hline(top:row(2), 1, M.styles.divider)
+  return body
 end
 
 function M.short_kind(kind)
@@ -87,6 +110,226 @@ function M.format_clock(epoch_ms)
   if type(epoch_ms) ~= "number" or epoch_ms <= 0 then return "" end
   local ts_s = math.floor(epoch_ms / 1000)
   return os.date("%H:%M", ts_s)
+end
+
+function M.format_duration(ms)
+  ms = tonumber(ms) or 0
+  if ms <= 0 then return "" end
+  if ms < 1000 then return tostring(math.floor(ms)) .. "ms" end
+  local s = ms / 1000
+  if s < 60 then return string.format("%.1fs", s) end
+  local m = math.floor(s / 60)
+  local rem = math.floor(s % 60)
+  return string.format("%dm %ds", m, rem)
+end
+
+function M.format_elapsed(sec)
+  sec = math.max(0, math.floor(tonumber(sec) or 0))
+  if sec < 60 then return tostring(sec) .. "s" end
+  local m = math.floor(sec / 60)
+  local rem = sec % 60
+  return string.format("%dm %ds", m, rem)
+end
+
+function M.wrap_lines(text, width)
+  width = math.max(12, math.floor(width or 72))
+  local out = {}
+  if not text or text == "" then return out end
+  local s = tostring(text):gsub("\r\n", "\n"):gsub("\r", "\n")
+  local start = 1
+  while true do
+    local nl = s:find("\n", start, true)
+    local raw = nl and s:sub(start, nl - 1) or s:sub(start)
+    if raw == "" then
+      out[#out + 1] = ""
+    else
+      local ok, wrapped = pcall(rex.text.wrap, raw, width)
+      if ok and type(wrapped) == "table" and #wrapped > 0 then
+        for _, wl in ipairs(wrapped) do
+          out[#out + 1] = wl
+        end
+      else
+        out[#out + 1] = raw
+      end
+    end
+    if not nl then break end
+    start = nl + 1
+  end
+  return out
+end
+
+-- Render a rounded chat bubble (right-aligned for reader's own messages, left-aligned for others).
+function M.render_bubble(header_text, text, mentions, col_width, right_align)
+  local cw = math.max(28, math.floor(col_width or 76))
+  local max_box_w = right_align and math.max(28, math.floor(cw * 0.78)) or math.max(28, math.floor(cw * 0.85))
+  max_box_w = math.min(max_box_w, cw - 1)
+  local inner_max = math.max(16, max_box_w - 4)
+
+  local body_lines = M.wrap_lines(text or "", inner_max)
+  if mentions and #mentions > 0 then
+    local mline = "@" .. table.concat(mentions, " @")
+    for _, wl in ipairs(M.wrap_lines(mline, inner_max)) do
+      body_lines[#body_lines + 1] = wl
+    end
+  end
+  if #body_lines == 0 then body_lines[1] = "" end
+
+  local hdr_w = rex.text.width(header_text or "")
+  local content_w = hdr_w + 2
+  for _, l in ipairs(body_lines) do
+    local lw = rex.text.width(l)
+    if lw > content_w then content_w = lw end
+  end
+  local inner_w = math.min(inner_max, math.max(16, content_w))
+  local box_w = inner_w + 4
+  local pad = right_align and string.rep(" ", math.max(0, cw - box_w)) or ""
+
+  local top_dashes = math.max(1, box_w - 4 - hdr_w - 1)
+  local top = pad .. "╭─ " .. (header_text or "") .. " " .. string.rep("─", top_dashes) .. "╮"
+  local bot = pad .. "╰" .. string.rep("─", box_w - 2) .. "╯"
+
+  local out = { top }
+  for _, l in ipairs(body_lines) do
+    local lw = rex.text.width(l)
+    local rpad = string.rep(" ", math.max(0, inner_w - lw))
+    out[#out + 1] = pad .. "│ " .. l .. rpad .. " │"
+  end
+  out[#out + 1] = bot
+  return out
+end
+
+-- Clean inline Markdown cleanup (outside code spans) for crisp plain-text terminal rendering.
+local function clean_inline_md(s)
+  if not s or s == "" then return "" end
+  -- Split by inline `code` spans so we never alter code
+  local parts = {}
+  local pos = 1
+  while pos <= #s do
+    local b1 = s:find("`", pos, true)
+    if not b1 then
+      parts[#parts + 1] = { code = false, text = s:sub(pos) }
+      break
+    end
+    local b2 = s:find("`", b1 + 1, true)
+    if not b2 then
+      parts[#parts + 1] = { code = false, text = s:sub(pos) }
+      break
+    end
+    if b1 > pos then
+      parts[#parts + 1] = { code = false, text = s:sub(pos, b1 - 1) }
+    end
+    parts[#parts + 1] = { code = true, text = s:sub(b1, b2) }
+    pos = b2 + 1
+  end
+  for i, p in ipairs(parts) do
+    if not p.code then
+      local t = p.text
+      t = t:gsub("%[([^%]]+)%]%(([^%)]+)%)", "%1 (%2)")
+      t = t:gsub("%*%*([^%*]+)%*%*", "%1")
+      t = t:gsub("__([^_]+)__", "%1")
+      parts[i] = t
+    else
+      parts[i] = p.text
+    end
+  end
+  return table.concat(parts)
+end
+
+-- Render Markdown assistant text cleanly wrapped to col_width.
+function M.render_markdown(text, col_width)
+  local cw = math.max(24, math.floor(col_width or 76))
+  local out = {}
+  if not text or text == "" then return out end
+  local s = tostring(text):gsub("\r\n", "\n"):gsub("\r", "\n")
+
+  local in_code = false
+  local code_w = math.max(20, cw - 3)
+  local rule_w = math.min(cw - 2, 60)
+
+  local start = 1
+  while true do
+    local nl = s:find("\n", start, true)
+    local line = nl and s:sub(start, nl - 1) or s:sub(start)
+
+    local fence_lang = line:match("^%s*```(.*)$")
+    if fence_lang ~= nil then
+      if not in_code then
+        in_code = true
+        local lang = fence_lang:match("^%s*(.-)%s*$")
+        local hdr = lang ~= "" and ("┌─ " .. lang .. " ") or "┌─ "
+        local dashes = math.max(2, math.min(cw - 2, 64) - rex.text.width(hdr))
+        out[#out + 1] = hdr .. string.rep("─", dashes)
+      else
+        in_code = false
+        out[#out + 1] = "└" .. string.rep("─", math.max(4, math.min(cw - 2, 64) - 1))
+      end
+    elseif in_code then
+      if line == "" then
+        out[#out + 1] = "│"
+      else
+        for _, wl in ipairs(M.wrap_lines(line, code_w)) do
+          out[#out + 1] = "│ " .. wl
+        end
+      end
+    elseif line:match("^%s*$") then
+      out[#out + 1] = ""
+    elseif line:match("^%s*[%-%*_=][%-%*_=][%-%*_=]+%s*$") then
+      out[#out + 1] = string.rep("─", rule_w)
+    else
+      local hashes, htext = line:match("^%s*(#+)%s+(.*)$")
+      if hashes then
+        local lvl = #hashes
+        local prefix = (lvl == 1 and "━━ ") or (lvl == 2 and "▸ ") or "▪ "
+        local clean = clean_inline_md(htext)
+        for idx, wl in ipairs(M.wrap_lines(clean, cw - rex.text.width(prefix))) do
+          out[#out + 1] = (idx == 1 and prefix or string.rep(" ", rex.text.width(prefix))) .. wl
+        end
+      else
+        local qtext = line:match("^%s*>%s?(.*)$")
+        if qtext then
+          local clean = clean_inline_md(qtext)
+          for _, wl in ipairs(M.wrap_lines(clean, cw - 3)) do
+            out[#out + 1] = "▎ " .. wl
+          end
+        else
+          local bindent, btext = line:match("^(%s*)[%-%*%+]%s+(.*)$")
+          if btext then
+            local pad = string.rep(" ", math.min(8, #bindent))
+            local prefix = pad .. "• "
+            local cont = pad .. "  "
+            local clean = clean_inline_md(btext)
+            for idx, wl in ipairs(M.wrap_lines(clean, cw - #prefix)) do
+              out[#out + 1] = (idx == 1 and prefix or cont) .. wl
+            end
+          else
+            local nindent, num, ntext = line:match("^(%s*)(%d+[%.%)])%s+(.*)$")
+            if ntext then
+              local pad = string.rep(" ", math.min(8, #nindent))
+              local prefix = pad .. num .. " "
+              local cont = string.rep(" ", #prefix)
+              local clean = clean_inline_md(ntext)
+              for idx, wl in ipairs(M.wrap_lines(clean, cw - #prefix)) do
+                out[#out + 1] = (idx == 1 and prefix or cont) .. wl
+              end
+            else
+              local clean = clean_inline_md(line)
+              for _, wl in ipairs(M.wrap_lines(clean, cw)) do
+                out[#out + 1] = wl
+              end
+            end
+          end
+        end
+      end
+    end
+
+    if not nl then break end
+    start = nl + 1
+  end
+
+  if in_code then
+    out[#out + 1] = "└" .. string.rep("─", math.max(4, math.min(cw - 2, 64) - 1))
+  end
+  return out
 end
 
 function M.format_tokens(n)

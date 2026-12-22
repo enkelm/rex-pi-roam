@@ -42,18 +42,41 @@ async function startWatch(watchable, ctx, onUpdate) {
   }
   const w = await watchable.watch(ctx);
   let stopped = false;
-  const fire = () => {
-    if (!stopped) onUpdate(w.value);
+  const fire = async (val) => {
+    if (stopped) return;
+    try {
+      await onUpdate(val !== undefined ? val : w.value);
+    } catch (err) {
+      logErr(`watch listener error: ${err?.message || err}`);
+    }
   };
-  fire();
-  if (typeof w.subscribe === "function") {
-    w.subscribe(() => fire());
+  await fire(w.value);
+  if (typeof w.start === "function") {
+    w.start(async (call) => {
+      if (stopped) return;
+      if (call && call.kind === "failed") {
+        logErr(`watch transient failure: ${call.error?.message || call.error}`);
+        return;
+      }
+      await fire(call && "value" in call ? call.value : w.value);
+    });
+    if (w.closed && typeof w.closed.then === "function") {
+      w.closed
+        .then((end) => {
+          if (!stopped && end && (end.kind === "failed" || end.kind === "listener_error")) {
+            logErr(`watch closed (${end.kind}): ${end.error?.message || end.error}`);
+          }
+        })
+        .catch(() => {});
+    }
+  } else if (typeof w.subscribe === "function") {
+    w.subscribe(() => { fire(w.value); });
   } else if (typeof w[Symbol.asyncIterator] === "function") {
     (async () => {
       try {
         for await (const _ of w) {
           if (stopped) break;
-          fire();
+          await fire(w.value);
         }
       } catch {
         // stopped or closed
@@ -282,7 +305,7 @@ function computeFigures(view, activeModelChoice, providerModelsList) {
   };
 }
 
-function summarizeLive(view) {
+function summarizeLive(view, parsedEntries) {
   const live = view?.docs?.["pi.live"] || {};
   const inbox = view?.docs?.["pi.inbox"] || {};
   const busy = Boolean(live.run);
@@ -290,6 +313,7 @@ function summarizeLive(view) {
   let streamingThinking = "";
   const streamingCalls = [];
   const genMsg = live.generation?.message;
+  const streamingTimestamp = genMsg?.timestamp || null;
   if (genMsg && Array.isArray(genMsg.content)) {
     for (const b of genMsg.content) {
       if (b?.type === "text" && b.text) streamingText += b.text;
@@ -297,6 +321,22 @@ function summarizeLive(view) {
       else if (b?.type === "toolCall") streamingCalls.push({ id: b.id, name: b.name });
     }
   }
+
+  // Deduplicate live.streamingText against the latest committed pi.assistant entry
+  if (streamingTimestamp && Array.isArray(parsedEntries) && parsedEntries.length > 0) {
+    for (let i = parsedEntries.length - 1; i >= 0; i--) {
+      const e = parsedEntries[i];
+      if (e && e.role === "assistant") {
+        if (e.timestamp && e.timestamp === streamingTimestamp) {
+          streamingText = "";
+          streamingThinking = "";
+          streamingCalls.length = 0;
+        }
+        break;
+      }
+    }
+  }
+
   const activeTools = (live.tools || []).map((t) => ({
     callId: t.callId,
     name: t.name,
@@ -319,13 +359,14 @@ function summarizeLive(view) {
   return {
     busy,
     turns: live.run?.turns || 0,
+    startedAt: live.run?.startedAt || null,
     compacting: Array.isArray(live.compactions) && live.compactions.length > 0,
     runFailure: safeClone(live.runFailure) || null,
     compactionFailure: safeClone(live.compactionFailure) || null,
     streamingText,
     streamingThinking,
     streamingCalls,
-    streamingTimestamp: genMsg?.timestamp || null,
+    streamingTimestamp,
     activeTools,
     queued,
   };
@@ -429,9 +470,23 @@ async function main() {
     }
   }
 
+  async function resolveConcreteWorkspace(workspace) {
+    if (workspace && workspace !== PI_WORKSPACE) return workspace;
+    const wsRef = await holdAndGet(Workspace, { workspace: PI_WORKSPACE });
+    try {
+      const w = await wsRef.info.watch(ctx);
+      const id = w.value?.workspace || PI_WORKSPACE;
+      await w.stop?.();
+      return id;
+    } finally {
+      wsRef.release?.();
+    }
+  }
+
   async function loadMachines(workspace) {
     if (!environments.Machines) return [];
-    const ref = await holdAndGet(environments.Machines, { workspace });
+    const concrete = await resolveConcreteWorkspace(workspace);
+    const ref = await holdAndGet(environments.Machines, { workspace: concrete });
     try {
       const w = await ref.machines.watch(ctx);
       const rows = safeClone(w.value?.rows || w.value || []) || [];
@@ -440,6 +495,44 @@ async function main() {
     } finally {
       ref.release?.();
     }
+  }
+
+  async function loadRecentFolders(machinesList) {
+    if (!sessionsOwn.RecentFolders || !Array.isArray(machinesList) || machinesList.length === 0) {
+      return [];
+    }
+    const out = [];
+    const seen = new Set();
+    for (const m of machinesList) {
+      const mid = m?.machine;
+      if (!mid) continue;
+      let ref = null;
+      try {
+        ref = await holdAndGet(sessionsOwn.RecentFolders, { machine: mid });
+        if (ref?.folders) {
+          const w = await ref.folders.watch(ctx);
+          const rows = safeClone(w.value?.rows || w.value || []) || [];
+          await w.stop?.();
+          for (const folder of rows) {
+            const fStr = typeof folder === "string" ? folder : folder?.folder;
+            if (!fStr) continue;
+            const key = `${mid}:${fStr}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push({
+              machine: mid,
+              machineName: m.name || mid,
+              folder: fStr,
+            });
+          }
+        }
+      } catch (err) {
+        logErr(`RecentFolders(${mid}): ${err?.message || err}`);
+      } finally {
+        try { ref?.release?.(); } catch {}
+      }
+    }
+    return out;
   }
 
   async function connect() {
@@ -533,6 +626,7 @@ async function main() {
       let archivedRows = [];
       let globalModels = [];
       let globalMachines = [];
+      let globalRecentFolders = [];
       const topWatches = [];
       const topRefs = [];
       let debounce = null;
@@ -558,6 +652,7 @@ async function main() {
               inbox: inboxSnapshot,
               models: globalModels,
               machines: globalMachines,
+              recentFolders: globalRecentFolders,
             },
           });
         }, 40);
@@ -569,7 +664,13 @@ async function main() {
         if (loadedGlobalExtras || !rootWsId) return;
         loadedGlobalExtras = true;
         loadProviderModels(rootWsId, "new").then((m) => { globalModels = m; pushNow(); }).catch(() => {});
-        loadMachines(rootWsId).then((m) => { globalMachines = m; pushNow(); }).catch(() => {});
+        loadMachines(rootWsId)
+          .then(async (m) => {
+            globalMachines = m;
+            globalRecentFolders = await loadRecentFolders(m);
+            pushNow();
+          })
+          .catch(() => {});
       };
 
       const watchWorkspace = async (wsId) => {
@@ -650,9 +751,15 @@ async function main() {
 
       await syncExpanded(args.expanded || []);
 
-      // Load global models + machines in background
+      // Load global models + machines + recent folders in background
       loadProviderModels(PI_WORKSPACE, "new").then((m) => { globalModels = m; pushNow(); }).catch(() => {});
-      loadMachines(PI_WORKSPACE).then((m) => { globalMachines = m; pushNow(); }).catch(() => {});
+      loadMachines(PI_WORKSPACE)
+        .then(async (m) => {
+          globalMachines = m;
+          globalRecentFolders = await loadRecentFolders(m);
+          pushNow();
+        })
+        .catch(() => {});
 
       entry.stop = async () => {
         if (debounce) clearTimeout(debounce);
@@ -687,8 +794,10 @@ async function main() {
       let convView = null;
       let convReturned = [];
       let entries = [];
+      let firstRawEntryId = null;
       let providerModels = [];
       let machines = [];
+      let recentFolders = [];
       let termList = [];
       let debounce = null;
 
@@ -700,7 +809,13 @@ async function main() {
           const activeModel = activeMeta?.model || sessionModel || null;
           const activeLocation = activeMeta?.location || sessionLocation || null;
           const figures = computeFigures(convView, activeModel, providerModels);
-          const live = summarizeLive(convView);
+          const live = summarizeLive(convView, entries);
+          if (activeMeta?.run?.kind === "busy" && activeMeta.run.work) {
+            live.work = safeClone(activeMeta.run.work);
+            if (!live.startedAt && activeMeta.run.work.startedAt) {
+              live.startedAt = activeMeta.run.work.startedAt;
+            }
+          }
           emit({
             event: "session",
             sub: subId,
@@ -714,17 +829,19 @@ async function main() {
               location: activeLocation,
               things: sessionThings,
               entries,
+              firstRawEntryId,
               hasEarlier: Boolean(convView?.before),
               live,
               figures,
               returned: convReturned,
               models: providerModels,
               machines,
+              recentFolders,
               terminals: termList,
               rawDocs: safeClone(convView?.docs || {}),
             },
           });
-        }, 35);
+        }, 25);
       };
 
       const attachConversation = async (convKey) => {
@@ -738,6 +855,7 @@ async function main() {
           convWatches.push(await startWatch(convRef.view, ctx, (v) => {
             convView = safeClone(v);
             const raw = Array.isArray(convView?.entries) ? convView.entries : [];
+            firstRawEntryId = raw.length > 0 && raw[0]?.id !== undefined ? raw[0].id : null;
             entries = raw.map(parseEntryRecord).filter(Boolean);
             pushNow();
           }));
@@ -805,9 +923,15 @@ async function main() {
         }
       }
 
-      // Load models & machines for this session
+      // Load models, machines & recent folders for this session
       loadProviderModels(session, "own").then((m) => { providerModels = m; pushNow(); }).catch(() => {});
-      loadMachines(session).then((m) => { machines = m; pushNow(); }).catch(() => {});
+      loadMachines(session)
+        .then(async (m) => {
+          machines = m;
+          recentFolders = await loadRecentFolders(m);
+          pushNow();
+        })
+        .catch(() => {});
 
       entry.stop = async () => {
         if (debounce) clearTimeout(debounce);
@@ -1041,7 +1165,8 @@ async function main() {
       }
       if (op === "list_machines") {
         const machines = await loadMachines(args.workspace ?? PI_WORKSPACE);
-        return reply(true, { machines });
+        const recentFolders = await loadRecentFolders(machines);
+        return reply(true, { machines, recentFolders });
       }
 
       if (op === "make_workspace") {
@@ -1240,6 +1365,31 @@ async function main() {
         try {
           const res = await ref.withdraw({ item: Number(args.item) }, ctx);
           return reply(true, res);
+        } finally { ref.release?.(); }
+      }
+      if (op === "chat_load_earlier") {
+        const ref = await holdAndGet(sessions.AgentConversation, {
+          session: args.session,
+          conversation: String(args.conversation || "1"),
+        });
+        try {
+          const query = {
+            order: "descending",
+            limit: Math.min(100, Math.max(1, Number(args.limit || 50))),
+          };
+          if (args.maxEntry !== undefined && args.maxEntry !== null) {
+            query.maxEntry = Number(args.maxEntry);
+          }
+          const page = await ref.entries(query, ctx);
+          const rawItems = Array.isArray(page?.items) ? page.items : [];
+          const sorted = [...rawItems].sort((a, b) => Number(a?.id || 0) - Number(b?.id || 0));
+          const parsed = sorted.map(parseEntryRecord).filter(Boolean);
+          const firstId = sorted.length > 0 && sorted[0]?.id !== undefined ? sorted[0].id : null;
+          return reply(true, {
+            entries: parsed,
+            firstId,
+            more: Boolean(page?.more),
+          });
         } finally { ref.release?.(); }
       }
 
