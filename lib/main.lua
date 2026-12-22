@@ -19,6 +19,9 @@ local DETAIL_NAMES = { "Answers", "Standard", "Thinking", "Every step" }
 local SLASH_COMMANDS = {
   { cmd = "/compact",  args = "[note]", desc = "Compact context",         takes_args = true },
   { cmd = "/model",    args = "",       desc = "Choose model & thinking" },
+  { cmd = "/steps",    args = "",       desc = "Inspect tool steps" },
+  { cmd = "/folder",   args = "",       desc = "Working folder & machine" },
+  { cmd = "/plugins",  args = "",       desc = "Manage Pi Roam plugins" },
   { cmd = "/terminal", args = "",       desc = "Pi Roam PTY terminal",    aliases = { "/term" } },
   { cmd = "/shell",    args = "",       desc = "Local shell in folder" },
   { cmd = "/files",    args = "",       desc = "Rex File Browser" },
@@ -51,6 +54,412 @@ local function is_switch_kind(kind)
     or kind == "pi.prompt.skills"
     or kind == "pi.prompt.templates"
     or kind == "pi.tools.coding"
+end
+
+local function is_defaults_kind(kind)
+  return kind == "pi.sessions.defaults"
+end
+
+local function format_defaults_location(loc)
+  if type(loc) ~= "table" then return "Scratch (This device)" end
+  if loc.kind == "folder" and loc.location then
+    return ui.short_path(loc.location.folder or "")
+  elseif loc.kind == "scratch" then
+    return "Scratch (" .. tostring(loc.machine or "This device") .. ")"
+  end
+  return "Scratch (This device)"
+end
+
+local function build_defaults_rows(data)
+  local d = data and data.content and data.content.state and data.content.state.defaults or {}
+  local m = d.model
+  local model_str = "(none — choose model)"
+  if type(m) == "table" and m.model then
+    model_str = tostring(m.model) .. ((m.thinking and m.thinking ~= "off") and (" · " .. tostring(m.thinking)) or "")
+  end
+  return {
+    { key = "model",     mode = "defaults_model",    label = "Default Model",  desc = model_str,                       raw = m },
+    { key = "shared",    mode = "defaults_shared",   label = "Shared",         desc = d.shared == true and "true" or "false", enabled = d.shared == true },
+    { key = "location",  mode = "defaults_location", label = "Default Folder", desc = format_defaults_location(d.location), raw = d.location },
+    { key = "opensWith", mode = "readonly",          label = "Opens With",     desc = tostring(d.opensWith or "(default)") },
+  }
+end
+
+local function current_draft_key(block)
+  if block.state.mode == "chat" and block.state.session and block.state.session ~= "" then
+    return block.state.session
+  end
+  if block.state.mode == "start" then
+    return "__start__"
+  end
+  return nil
+end
+
+local function save_current_draft(block)
+  local key = current_draft_key(block)
+  if not key or not block.cache.composer then return end
+  hub.save_draft(key, block.cache.composer.text or "", block.cache.pending_mentions or {})
+end
+
+local function restore_draft(block)
+  local key = current_draft_key(block)
+  if not key or not block.cache.composer then return end
+  local txt, pm = hub.load_draft(key)
+  block.cache.composer.text = txt
+  block.cache.pending_mentions = pm
+end
+
+local function join_path(folder, rel)
+  if not rel or rel == "" then return folder or "" end
+  if rel:sub(1, 1) == "/" then return rel end
+  if not folder or folder == "" then return rel end
+  if folder:sub(-1) == "/" then return folder .. rel end
+  return folder .. "/" .. rel
+end
+
+local function count_active_mentions(text, pending_mentions)
+  if type(text) ~= "string" or text == "" then return 0 end
+  local n = 0
+  local seen = {}
+  for _, pm in ipairs(pending_mentions or {}) do
+    if pm and pm.label and pm.label ~= "" and not seen[pm.label] then
+      if text:find("@" .. pm.label, 1, true) then
+        seen[pm.label] = true
+        n = n + 1
+      end
+    end
+  end
+  return n
+end
+
+-- Detect an active `@<query>` token at the end of the composer (not when starting with `/`).
+local function detect_at_mention(text, dismissed_pos, pending_mentions)
+  if type(text) ~= "string" or text == "" then return nil end
+  if text:sub(1, 1) == "/" then return nil end
+
+  local at_pos = nil
+  local i = #text
+  while i >= 1 do
+    local b = text:sub(i, i)
+    if b == "@" then
+      if i == 1 or text:sub(i - 1, i - 1):match("%s") then
+        at_pos = i
+      end
+      break
+    elseif b == "\n" or b == "\r" then
+      break
+    end
+    i = i - 1
+  end
+  if not at_pos then return nil end
+  if dismissed_pos and dismissed_pos == at_pos then return nil end
+
+  local after = text:sub(at_pos + 1)
+  if after:find("[\r\n@]") then return nil end
+
+  -- Allow up to 1 space after `@` (e.g. `@My Doc`), reject 2+ spaces
+  local spaces = 0
+  for _ in after:gmatch(" ") do spaces = spaces + 1 end
+  if spaces > 1 then return nil end
+
+  -- If `after` ends with a space and matches an already-inserted pending mention, it's complete!
+  if after:sub(-1) == " " then
+    local trimmed = after:sub(1, -2)
+    for _, pm in ipairs(pending_mentions or {}) do
+      if pm and pm.label == trimmed then
+        return nil
+      end
+    end
+  end
+
+  return { start_pos = at_pos, query = after }
+end
+
+local function active_files_context(block)
+  local sdata = block.cache.session_data
+  if block.state.mode == "chat" and sdata and sdata.location and sdata.location.machine and sdata.location.folder then
+    return {
+      workspace = block.state.session or "",
+      machine = sdata.location.machine,
+      folder = sdata.location.folder,
+    }
+  end
+  if block.state.mode == "start" then
+    if block.cache.start_machine and block.cache.start_folder then
+      return {
+        workspace = (block.cache.start_project and block.cache.start_project.workspace) or "",
+        machine = block.cache.start_machine,
+        folder = block.cache.start_folder,
+      }
+    end
+    local rec = hub.rail_data and hub.rail_data.recentFolders or {}
+    if rec[1] and rec[1].machine and rec[1].folder then
+      return {
+        workspace = (block.cache.start_project and block.cache.start_project.workspace) or "",
+        machine = rec[1].machine,
+        folder = rec[1].folder,
+      }
+    end
+  end
+  return nil
+end
+
+local function schedule_mention_files_search(block, query)
+  local fctx = active_files_context(block)
+  block.cache.mention_search_gen = (block.cache.mention_search_gen or 0) + 1
+  local gen = block.cache.mention_search_gen
+  if not fctx then
+    block.cache.mention_files = nil
+    block.cache.mention_searching = false
+    return
+  end
+
+  block.cache.mention_searching = true
+  block:after(0.15, function()
+    if block.cache.mention_search_gen ~= gen then return end
+    bridge.request("files_search", {
+      workspace = fctx.workspace,
+      machine = fctx.machine,
+      folder = fctx.folder,
+      query = query or "",
+    }, function(ok, res)
+      if block.cache.mention_search_gen ~= gen then return end
+      block.cache.mention_searching = false
+      if ok and type(res) == "table" and type(res.files) == "table" then
+        block.cache.mention_files = {
+          files = res.files,
+          machine = fctx.machine,
+          folder = fctx.folder,
+          query = query or "",
+        }
+      else
+        block.cache.mention_files = nil
+      end
+      block:redraw()
+    end)
+  end)
+end
+
+local function build_mention_candidates(block, query)
+  local st = ui.styles
+  local q = (query or ""):lower():match("^%s*(.-)%s*$")
+  local tokens = {}
+  for tok in q:gmatch("%S+") do tokens[#tokens + 1] = tok end
+
+  local function matches(text)
+    if #tokens == 0 then return true end
+    local hay = (text or ""):lower()
+    for _, tok in ipairs(tokens) do
+      if not hay:find(tok, 1, true) then return false end
+    end
+    return true
+  end
+
+  local out = {}
+  local rdata = hub.rail_data or {}
+  local sdata = block.cache.session_data or {}
+  local root_ws = rdata.workspaces and rdata.workspaces[""]
+  local root_concrete = (root_ws and root_ws.info and root_ws.info.workspace) or ""
+  local cur_ws = (block.state.mode == "chat" and block.state.session ~= "" and block.state.session) or root_concrete
+
+  -- 1. Current workspace / session Things (plus root Things)
+  local seen_thing = {}
+  local function add_things(list, fallback_ws)
+    for _, th in ipairs(list or {}) do
+      if th and th.thing and th.name and th.name ~= "" and not th.hidden and not seen_thing[th.thing] then
+        if matches(th.name .. " " .. ui.short_kind(th.kind)) then
+          seen_thing[th.thing] = true
+          local ws_id = (th.from and th.from ~= "" and th.from) or fallback_ws or root_concrete
+          out[#out + 1] = {
+            badge = ui.kind_badge(th.kind),
+            badge_st = ui.kind_style(th.kind),
+            label = th.name,
+            detail = ui.short_kind(th.kind),
+            mention = {
+              kind = "mention",
+              type = th.kind,
+              subject = { workspace = ws_id, thing = th.thing },
+              label = th.name,
+            },
+          }
+        end
+      end
+    end
+  end
+  add_things(sdata.things, cur_ws)
+  if root_ws then add_things(root_ws.things, root_concrete) end
+
+  -- 2. Live Files / Folders from debounced files_search
+  local mf = block.cache.mention_files
+  if mf and type(mf.files) == "table" then
+    local fcount = 0
+    for _, f in ipairs(mf.files) do
+      if f and f.path and f.path ~= "" and matches(f.path) then
+        fcount = fcount + 1
+        if fcount > 10 then break end
+        local is_dir = (f.kind == "directory")
+        out[#out + 1] = {
+          badge = is_dir and "DIR" or "FILE",
+          badge_st = is_dir and st.link or st.ok,
+          label = f.path,
+          detail = is_dir and "Folder" or "File",
+          mention = {
+            kind = "mention",
+            type = "pi.files.file",
+            subject = { machine = mf.machine, path = join_path(mf.folder, f.path) },
+            label = f.path,
+          },
+        }
+      end
+    end
+  end
+
+  -- 3. Sessions
+  local seen_sess = {}
+  for _, p in ipairs(rdata.pinned or {}) do
+    local sid = p.row or p.workspace
+    if sid and p.name and p.name ~= "" and not seen_sess[sid] and matches(p.name) then
+      seen_sess[sid] = true
+      out[#out + 1] = {
+        badge = "CHAT",
+        badge_st = st.cyan,
+        label = p.name,
+        detail = "Pinned session",
+        mention = {
+          kind = "mention",
+          type = "pi.sessions.session",
+          subject = { session = sid },
+          label = p.name,
+        },
+      }
+    end
+  end
+  for _, ws in pairs(rdata.workspaces or {}) do
+    for _, ch in ipairs(ws.children or {}) do
+      if (ch.leaf == true or ch.kind == "pi.sessions.session") and ch.workspace and ch.name and ch.name ~= "" and not seen_sess[ch.workspace] then
+        if matches(ch.name) then
+          seen_sess[ch.workspace] = true
+          out[#out + 1] = {
+            badge = "CHAT",
+            badge_st = st.cyan,
+            label = ch.name,
+            detail = "Session",
+            mention = {
+              kind = "mention",
+              type = "pi.sessions.session",
+              subject = { session = ch.workspace },
+              label = ch.name,
+            },
+          }
+        end
+      end
+    end
+  end
+
+  -- 4. Projects
+  local seen_proj = {}
+  for _, ws in pairs(rdata.workspaces or {}) do
+    for _, ch in ipairs(ws.children or {}) do
+      if not (ch.leaf == true or ch.kind == "pi.sessions.session") and ch.workspace and ch.name and ch.name ~= "" and not seen_proj[ch.workspace] then
+        if matches(ch.name) then
+          seen_proj[ch.workspace] = true
+          out[#out + 1] = {
+            badge = "PROJ",
+            badge_st = st.project,
+            label = ch.name,
+            detail = "Project",
+            mention = {
+              kind = "mention",
+              type = "pi.mentions.workspace",
+              subject = { workspace = ch.workspace },
+              label = ch.name,
+            },
+          }
+        end
+      end
+    end
+  end
+
+  -- Cap to 24 entries for crisp popup navigation
+  if #out > 24 then
+    local capped = {}
+    for i = 1, 24 do capped[i] = out[i] end
+    return capped
+  end
+  return out
+end
+
+local function accept_mention_candidate(block, cand, at_info)
+  if not cand or not at_info then return false end
+  local txt = block.cache.composer.text or ""
+  local prefix = txt:sub(1, at_info.start_pos - 1)
+  local inserted = "@" .. tostring(cand.label) .. " "
+  block.cache.composer.text = prefix .. inserted
+
+  local pm = block.cache.pending_mentions or {}
+  local replaced = false
+  for i, existing in ipairs(pm) do
+    if existing.label == cand.label then
+      pm[i] = { label = cand.label, part = cand.mention }
+      replaced = true
+      break
+    end
+  end
+  if not replaced then
+    pm[#pm + 1] = { label = cand.label, part = cand.mention }
+  end
+  block.cache.pending_mentions = pm
+  block.cache.mention_sel = 1
+  block.cache.mention_dismissed_at = nil
+  block:redraw()
+  return true
+end
+
+-- Split composer text around tracked `@<label>` occurrences into Pi Roam structured `parts`.
+local function build_submit_parts(text, pending_mentions)
+  local parts = rex.json.array()
+  local active = {}
+  local seen = {}
+  for _, pm in ipairs(pending_mentions or {}) do
+    if pm and pm.label and pm.label ~= "" and pm.part and not seen[pm.label] then
+      if text:find("@" .. pm.label, 1, true) then
+        seen[pm.label] = true
+        active[#active + 1] = pm
+      end
+    end
+  end
+  if #active == 0 then
+    parts[1] = text
+    return parts
+  end
+
+  table.sort(active, function(a, b) return #a.label > #b.label end)
+
+  local pos = 1
+  local len = #text
+  while pos <= len do
+    local best_s, best_e, best_pm = nil, nil, nil
+    for _, pm in ipairs(active) do
+      local needle = "@" .. pm.label
+      local s, e = text:find(needle, pos, true)
+      if s and (not best_s or s < best_s or (s == best_s and #needle > (best_e - best_s + 1))) then
+        best_s, best_e, best_pm = s, e, pm
+      end
+    end
+    if not best_s then
+      local tail = text:sub(pos)
+      if tail ~= "" then parts[#parts + 1] = tail end
+      break
+    end
+    if best_s > pos then
+      parts[#parts + 1] = text:sub(pos, best_s - 1)
+    end
+    parts[#parts + 1] = best_pm.part
+    pos = best_e + 1
+  end
+
+  if #parts == 0 then parts[1] = text end
+  return parts
 end
 
 -- Match slash commands by prefix first, then substring in command name or description.
@@ -264,6 +673,7 @@ end
 
 local function clear_active_sub(block)
   stop_spinner_timer(block)
+  ui.stop_nvim_sync(block)
   if block.cache.active_sub then
     bridge.unsubscribe(block.cache.active_sub)
     block.cache.active_sub = nil
@@ -272,10 +682,11 @@ end
 
 local navigate_to
 
-local function open_native_modal(block, kind, fallback_target)
+local function open_native_modal(block, kind, fallback_target, extra, custom_label)
   local ok, err = hub.open_float(block.id, {
     kind = kind,
-    label = modal.LABELS[kind] or "Pi Roam",
+    label = custom_label or modal.LABELS[kind] or "Pi Roam",
+    extra = extra,
   }, modal.BOUNDS[kind])
   if not ok then
     if fallback_target then
@@ -288,6 +699,7 @@ end
 
 navigate_to = function(block, target)
   target = target or { mode = "start" }
+  save_current_draft(block)
   clear_active_sub(block)
   block.state.mode = target.mode or "start"
   block.state.session = target.session or ""
@@ -313,10 +725,17 @@ navigate_to = function(block, target)
   block.cache.busy_started_at = nil
   block.cache.slash_sel = 1
   block.cache.slash_dismissed = false
+  block.cache.mention_sel = 1
+  block.cache.mention_dismissed_at = nil
+  block.cache.mention_files = nil
+  block.cache.mention_searching = false
+  block.cache.mention_search_gen = (block.cache.mention_search_gen or 0) + 1
+  block.cache.pending_mentions = {}
   block.cache.transcript = transcript.new({ follow_tail = true })
 
   if block.state.mode == "chat" and block.state.session ~= "" then
     block.cache.composing = true
+    restore_draft(block)
     block:set_title("Chat · " .. (block.state.title ~= "" and block.state.title or "Pi Roam"))
     local sub_id = "main-sess:" .. block.id
     block.cache.active_sub = sub_id
@@ -337,6 +756,8 @@ navigate_to = function(block, target)
     block.cache.composing = true
     block.cache.start_project = nil
     block.cache.start_folder = nil
+    block.cache.start_machine = nil
+    restore_draft(block)
     block:set_title("Pi Roam · New")
   elseif block.state.mode == "home" then
     block.cache.composing = false
@@ -367,7 +788,11 @@ navigate_to = function(block, target)
         block.state.title = data.row.name
         block:set_title("π " .. data.row.name)
       end
-      block.cache.switch_rows = build_thing_switches(data)
+      if is_defaults_kind(data and data.kind or block.state.kind) then
+        block.cache.switch_rows = build_defaults_rows(data)
+      else
+        block.cache.switch_rows = build_thing_switches(data)
+      end
       block.cache.tv.text = format_thing_body(data)
       block:redraw()
     end)
@@ -478,6 +903,24 @@ local function apply_model_choice(block, choice)
   block:redraw()
 end
 
+local function apply_location_choice(block, loc)
+  if not loc or not loc.machine or not loc.folder then return end
+  if block.state.mode == "start" then
+    block.cache.start_machine = loc.machine
+    block.cache.start_folder = loc.folder
+    set_toast(block, "Folder: " .. ui.short_path(loc.folder))
+  elseif block.state.mode == "chat" and block.state.session ~= "" then
+    bridge.request("set_location", {
+      session = block.state.session,
+      conversation = tostring(block.state.conversation or "1"),
+      location = { machine = loc.machine, folder = loc.folder },
+    }, function(ok, err)
+      set_toast(block, ok and ("Folder → " .. ui.short_path(loc.folder)) or ("Move folder failed: " .. tostring(err)), not ok)
+    end)
+  end
+  block:redraw()
+end
+
 local function load_earlier_messages(block)
   if block.cache.loading_earlier then return end
   local data = block.cache.session_data
@@ -537,7 +980,28 @@ local function run_slash_command(block, text)
 
   if cl == "/clear" then
     block.cache.composer.text = ""
+    block.cache.pending_mentions = {}
+    hub.clear_draft(current_draft_key(block))
     block:redraw()
+    return true
+  elseif cl == "/steps" then
+    block.cache.composer.text = ""
+    if block.state.mode ~= "chat" then
+      set_toast(block, "/steps works inside an active Chat session", true)
+      return true
+    end
+    block:redraw()
+    open_native_modal(block, "steps")
+    return true
+  elseif cl == "/folder" then
+    block.cache.composer.text = ""
+    block:redraw()
+    open_native_modal(block, "location")
+    return true
+  elseif cl == "/plugins" then
+    block.cache.composer.text = ""
+    block:redraw()
+    open_native_modal(block, "plugins")
     return true
   elseif cl == "/compact" then
     if block.state.mode ~= "chat" then
@@ -643,12 +1107,15 @@ local function submit_chat_or_start(block)
 
   if block.state.mode == "start" then
     local title = text:gsub("\n.*", ""):sub(1, 48)
+    local submit_parts = build_submit_parts(text, block.cache.pending_mentions)
     block.cache.composer.text = ""
+    block.cache.pending_mentions = {}
+    hub.clear_draft("__start__")
     local parent = block.cache.start_project and block.cache.start_project.workspace or ""
     local input = { nameFromFirstMessage = true }
     if block.cache.start_model then input.model = block.cache.start_model end
     if block.cache.start_folder and block.cache.start_machine then
-      input.location = { machine = block.cache.start_machine, folder = block.cache.start_folder }
+      input.location = { kind = "folder", location = { machine = block.cache.start_machine, folder = block.cache.start_folder } }
     end
     set_toast(block, "Starting session…")
     bridge.request("make_workspace", {
@@ -673,6 +1140,7 @@ local function submit_chat_or_start(block)
         session = sid,
         conversation = "1",
         text = text,
+        parts = submit_parts,
         whenBusy = "steer",
         to = "agent",
       }, function(ok2, err2)
@@ -688,11 +1156,14 @@ local function submit_chat_or_start(block)
     return
   end
 
-  -- Chat mode submit: optimistic instant display + follow tail + spinner
+  -- Chat mode submit: optimistic instant display + follow tail + spinner + structured MentionParts
   local data = block.cache.session_data
   local entries = (data and data.entries) or {}
   local last_id = (#entries > 0 and entries[#entries].id) or 0
+  local submit_parts = build_submit_parts(text, block.cache.pending_mentions)
   block.cache.composer.text = ""
+  block.cache.pending_mentions = {}
+  hub.clear_draft(block.state.session)
   block.cache.optimistic = { text = text, sent_at = os.time() * 1000, baseline_id = last_id }
   sync_spinner_timer(block)
   refresh_transcript(block, true)
@@ -702,6 +1173,7 @@ local function submit_chat_or_start(block)
     session = block.state.session,
     conversation = tostring(block.state.conversation or "1"),
     text = text,
+    parts = submit_parts,
     whenBusy = block.state.when_busy or "steer",
     to = "agent",
   }, function(ok, err)
@@ -787,18 +1259,93 @@ local function slash_popup_height(matches)
   return math.min(7, math.max(1, #matches)) + 2
 end
 
+-- Draw bordered interactive `@mentions` popup list right above the composer.
+local function draw_mention_popup(block, popup_area, candidates, loading)
+  local st = ui.styles
+  local w = popup_area.width
+  local h = popup_area.height
+  if w < 10 or h < 3 then return end
+
+  local top_row, rest = popup_area:cut_top(1)
+  local body_area, bot_row = rest:cut_bottom(1)
+
+  local title_txt = loading and " Mentions · searching… " or " Mentions "
+  local hint_txt = w >= 42 and " ↑↓ · Tab · ↵ " or ""
+  local inner_w = w - 2
+  local left_dashes = 1
+  local rem = math.max(1, inner_w - left_dashes - rex.text.width(title_txt) - rex.text.width(hint_txt) - (hint_txt ~= "" and 1 or 0))
+  local top_spans = {
+    { text = "╭" .. string.rep("─", left_dashes), style = st.border_focus },
+    { text = title_txt, style = st.mention },
+    { text = string.rep("─", rem), style = st.border_focus },
+  }
+  if hint_txt ~= "" then
+    top_spans[#top_spans + 1] = { text = hint_txt, style = st.dim }
+    top_spans[#top_spans + 1] = { text = "─", style = st.border_focus }
+  end
+  top_spans[#top_spans + 1] = { text = "╮", style = st.border_focus }
+  ui.print_spans(top_row, 1, 1, top_spans)
+
+  local left_b, mid_b = body_area:cut_left(2)
+  local inner, right_b = mid_b:cut_right(2)
+  for r = 1, body_area.height do
+    left_b:print(1, r, st.border_focus("│ "))
+    right_b:print(1, r, st.border_focus(" │"))
+  end
+
+  if #candidates == 0 then
+    inner:print(1, 1, st.dim(loading and "Searching files & workspace…" or "No matching mentions"))
+    block.cache.mention_list = nil
+  else
+    if (block.cache.mention_sel or 1) > #candidates then
+      block.cache.mention_sel = #candidates
+    elseif (block.cache.mention_sel or 1) < 1 then
+      block.cache.mention_sel = 1
+    end
+    local litems = {}
+    for _, c in ipairs(candidates) do
+      litems[#litems + 1] = {
+        (c.badge_st or st.cyan)(c.badge or ""),
+        st.bold(c.label or ""),
+        st.dim(c.detail or ""),
+      }
+    end
+    block.cache.mention_list = inner:list{
+      items = litems,
+      columns = {
+        { width = 6 },
+        { width = "auto" },
+        { width = 16 },
+      },
+      selected = block.cache.mention_sel or 1,
+    }
+  end
+
+  bot_row:print(1, 1, st.border_focus("╰" .. string.rep("─", math.max(1, w - 2)) .. "╯"))
+end
+
+local function mention_popup_height(at_info, candidates)
+  if not at_info then return 0 end
+  return math.min(7, math.max(1, #(candidates or {}))) + 2
+end
+
 local function draw_composer_dock(block, area, opts, start_y)
   local st = ui.styles
   local col = ui.center_column(area, 76)
   local col_x0 = area.width > 76 and math.floor((area.width - 76) / 2) or 0
   local has_warning = opts.no_model == true
   local slash_matches = opts.slash_matches
+  local at_info = opts.at_info
+  local mention_cands = opts.mention_cands
   local y_area = col
   local cur_y = start_y or 1
 
   block.cache.hit = block.cache.hit or {}
   block.cache.slash_list = nil
   block.cache.slash_matches = slash_matches
+  block.cache.mention_list = nil
+  block.cache.mention_cands = mention_cands
+  block.cache.mention_at_info = at_info
 
   -- Dock row above composer (Chat only: Subagents / Follow left, Detail/Bell right)
   if opts.show_dock ~= false then
@@ -831,13 +1378,21 @@ local function draw_composer_dock(block, area, opts, start_y)
     cur_y = cur_y + 1
   end
 
-  -- Interactive bordered `/commands` popup list directly above composer
+  -- Interactive bordered `/commands` or `@mentions` popup list directly above composer
   if slash_matches then
     local pop_h = slash_popup_height(slash_matches)
     if y_area.height > pop_h + 4 then
       local pop_area
       pop_area, y_area = y_area:cut_top(pop_h)
       draw_slash_popup(block, pop_area, slash_matches)
+      cur_y = cur_y + pop_h
+    end
+  elseif at_info then
+    local pop_h = mention_popup_height(at_info, mention_cands)
+    if y_area.height > pop_h + 4 then
+      local pop_area
+      pop_area, y_area = y_area:cut_top(pop_h)
+      draw_mention_popup(block, pop_area, mention_cands or {}, block.cache.mention_searching == true)
       cur_y = cur_y + pop_h
     end
   end
@@ -877,9 +1432,16 @@ local function draw_composer_dock(block, area, opts, start_y)
   local act_row, after_act = after_in:cut_top(1)
   act_row:print(1, 1, b_st("│ "))
   act_row:print(3, 1, st.plus_action("+"))
+  local ax = 5
+  local active_m_n = count_active_mentions(block.cache.composer.text or "", block.cache.pending_mentions)
+  if active_m_n > 0 then
+    local mbadge = "@" .. tostring(active_m_n)
+    act_row:print(ax, 1, st.mention(mbadge))
+    ax = ax + rex.text.width(mbadge) + 2
+  end
   if opts.busy then
     local wb = tostring(block.state.when_busy or "steer")
-    ui.print_spans(act_row, 5, 1, {
+    ui.print_spans(act_row, ax, 1, {
       { text = "[", style = st.dim },
       { text = wb, style = st.cyan },
       { text = " ^F]", style = st.dim },
@@ -927,18 +1489,23 @@ local function draw_composer_dock(block, area, opts, start_y)
     -- Right-aligned colored metadata (Location · Context meter · Cache Hit · Cost)
     local rspans = {}
     local rw = 0
+    local loc_w = 0
     local function add_r(txt, style)
       rspans[#rspans + 1] = { text = txt, style = style }
       rw = rw + rex.text.width(txt)
     end
     if opts.location_label and opts.location_label ~= "" then
-      add_r("🖥 " .. opts.location_label, st.location)
+      local lstr = "🖥 " .. opts.location_label
+      add_r(lstr, st.location)
+      loc_w = rex.text.width(lstr)
     end
+    local fig_offset = rw
     if opts.figures then
       local f = opts.figures
       local bar, bar_st = ui.meter(f.contextUsed, f.contextWindow, 5)
       local ctx_str = ui.format_tokens(f.contextUsed) .. "/" .. (f.contextWindow > 0 and ui.format_tokens(f.contextWindow) or "—")
       if rw > 0 then add_r("  ", st.plain) end
+      fig_offset = rw
       add_r(bar, bar_st)
       add_r(" " .. ctx_str, st.dim)
       add_r("  ", st.plain)
@@ -953,8 +1520,11 @@ local function draw_composer_dock(block, area, opts, start_y)
     if rw > 0 then
       local rx = math.max(left_w + 3, col.width - rw + 1)
       ui.print_spans(mrow, rx, 1, rspans, col.width)
+      if loc_w > 0 then
+        block.cache.hit.location_footer = { y = cur_y, x1 = col_x0 + rx, x2 = col_x0 + rx + loc_w - 1 }
+      end
       if opts.figures then
-        block.cache.hit.figures_footer = { y = cur_y, x1 = col_x0 + rx, x2 = col_x0 + col.width }
+        block.cache.hit.figures_footer = { y = cur_y, x1 = col_x0 + rx + fig_offset, x2 = col_x0 + col.width }
       end
     end
   end
@@ -989,8 +1559,13 @@ local function draw_chat(block, frame)
   ui.hline(top:row(2), 1, st.divider)
 
   local no_model = (data.model == nil)
-  local slash_matches = block.cache.composing and match_slash_commands(block.cache.composer.text or "", block.cache.slash_dismissed) or nil
-  local pop_h = slash_popup_height(slash_matches)
+  local comp_txt = block.cache.composer.text or ""
+  local slash_matches = block.cache.composing and match_slash_commands(comp_txt, block.cache.slash_dismissed) or nil
+  local at_info = (block.cache.composing and not slash_matches)
+    and detect_at_mention(comp_txt, block.cache.mention_dismissed_at, block.cache.pending_mentions)
+    or nil
+  local mention_cands = at_info and build_mention_candidates(block, at_info.query) or nil
+  local pop_h = slash_matches and slash_popup_height(slash_matches) or mention_popup_height(at_info, mention_cands)
   local composer_h = 6 + (no_model and 1 or 0) + pop_h
   local mid, hints_row = body:cut_bottom(1)
   local toast_row
@@ -1033,7 +1608,9 @@ local function draw_chat(block, frame)
     subagent_count = #(data.subagents or {}),
     follow_paused = block.cache.transcript.follow_tail == false,
     slash_matches = slash_matches,
-    placeholder = block.cache.composing and "Message Pi… (or /command)" or "Press i to message Pi…",
+    at_info = at_info,
+    mention_cands = mention_cands,
+    placeholder = block.cache.composing and "Message Pi… (/command or @mention)" or "Press i to message Pi…",
   }, comp_start_y)
 
   if toast_row then
@@ -1044,16 +1621,19 @@ local function draw_chat(block, frame)
     hints_row:hints{
       { key = "↵", label = "send" },
       { key = "/", label = "commands" },
+      { key = "@", label = "mention" },
       { key = "^P", label = "model" },
+      { key = "^W", label = "folder" },
       { key = "^N", label = "+ pane" },
-      { key = "^T", label = "terminal" },
       { key = "Esc", label = "normal" },
     }
   else
     local h = {
       { key = "i", label = "compose" },
       { key = "+", label = "pane" },
+      { key = "S", label = "steps" },
       { key = "m", label = "model" },
+      { key = "w", label = "folder" },
       { key = "v", label = "detail" },
       { key = "$", label = "figures" },
       { key = "Q", label = "quote" },
@@ -1091,8 +1671,13 @@ local function draw_start(block, frame)
   local toast_row
   if block.cache.toast then mid, toast_row = mid:cut_bottom(1) end
 
-  local slash_matches = block.cache.composing and match_slash_commands(block.cache.composer.text or "", block.cache.slash_dismissed) or nil
-  local pop_h = slash_popup_height(slash_matches)
+  local comp_txt = block.cache.composer.text or ""
+  local slash_matches = block.cache.composing and match_slash_commands(comp_txt, block.cache.slash_dismissed) or nil
+  local at_info = (block.cache.composing and not slash_matches)
+    and detect_at_mention(comp_txt, block.cache.mention_dismissed_at, block.cache.pending_mentions)
+    or nil
+  local mention_cands = at_info and build_mention_candidates(block, at_info.query) or nil
+  local pop_h = slash_matches and slash_popup_height(slash_matches) or mention_popup_height(at_info, mention_cands)
   local col = ui.center_column(mid, 76)
   local needed_h = 12 + pop_h
   local pad_top = math.max(1, math.floor((col.height - needed_h) / 2))
@@ -1139,11 +1724,13 @@ local function draw_start(block, frame)
     show_dock = false,
     no_model = false,
     slash_matches = slash_matches,
+    at_info = at_info,
+    mention_cands = mention_cands,
     model_name = sm and sm.model or nil,
     model_thinking = sm and sm.thinking or nil,
     model_label = "Choose a model (^P)",
     location_label = block.cache.start_folder and ui.short_path(block.cache.start_folder) or "This device",
-    placeholder = "Message Pi… (or /command)",
+    placeholder = "Message Pi… (/command or @mention)",
   }, comp_start_y)
 
   if toast_row then
@@ -1188,6 +1775,7 @@ local function draw_home(block, frame)
     { id = "inbox",    label = "[2] Inbox (" .. tostring(#(data.inbox or {})) .. ")", style = #(data.inbox or {}) > 0 and st.warn_bold or st.accent },
     { id = "settings", label = "[3] Settings", style = st.thing },
     { id = "search",   label = "[4] Search", style = st.search_action },
+    { id = "plugins",  label = "[5] Plugins", style = st.cyan },
   }
   for _, c in ipairs(chip_defs) do
     col:print(x, 6, c.style(c.label))
@@ -1223,6 +1811,7 @@ local function draw_home(block, frame)
     { key = "2", label = "inbox" },
     { key = "3", label = "settings" },
     { key = "4", label = "search" },
+    { key = "5", label = "plugins" },
   }
 end
 
@@ -1393,15 +1982,30 @@ local function draw_thing(block, frame)
   local toast_row
   if block.cache.toast then mid, toast_row = mid:cut_bottom(1) end
 
-  if is_switch_kind(kind) and #(block.cache.switch_rows or {}) > 0 then
+  if (is_switch_kind(kind) or is_defaults_kind(kind)) and #(block.cache.switch_rows or {}) > 0 then
     local items = {}
     for _, r in ipairs(block.cache.switch_rows) do
-      local check = r.mode == "readonly" and st.dim("  ·  ") or (r.enabled and st.ok_bold("[ ✓ ]") or st.err("[   ]"))
-      items[#items + 1] = { check, r.label, st.dim(r.desc) }
+      local check
+      if r.mode == "readonly" then
+        check = st.dim("  ·  ")
+      elseif r.mode == "defaults_model" then
+        check = st.model_name("  ◈  ")
+      elseif r.mode == "defaults_location" then
+        check = st.location("  🖥  ")
+      elseif r.enabled then
+        check = st.ok_bold("[ ✓ ]")
+      else
+        check = st.err("[   ]")
+      end
+      items[#items + 1] = {
+        check,
+        st.bold(r.label),
+        (r.mode == "defaults_model" and st.model_name or r.mode == "defaults_location" and st.location or st.dim)(r.desc),
+      }
     end
     block.cache.main_list = mid:list{
       items = items,
-      columns = { { title = "State", width = 6 }, { title = "Setting", width = "auto" }, { title = "Value", width = 14 } },
+      columns = { { title = "State", width = 6 }, { title = "Setting", width = 18 }, { title = "Value", width = "auto" } },
       selected = block.cache.list_sel or 1,
     }
   else
@@ -1409,10 +2013,10 @@ local function draw_thing(block, frame)
   end
 
   if toast_row then toast_row:print(2, 1, (block.cache.toast_err and st.err or st.ok)(block.cache.toast)) end
-  if is_switch_kind(kind) then
-    hints_row:hints{ { key = "Space/↵", label = "toggle" }, { key = "j/k", label = "move" }, { key = "H", label = "hide" }, { key = "y", label = "copy" } }
+  if is_switch_kind(kind) or is_defaults_kind(kind) then
+    hints_row:hints{ { key = "Space/↵", label = is_defaults_kind(kind) and "edit/toggle" or "toggle" }, { key = "j/k", label = "move" }, { key = "H", label = "hide" }, { key = "y", label = "copy" } }
   elseif kind == "pi.markdown-documents.document" or kind == "pi.prompt.instructions" then
-    hints_row:hints{ { key = "a", label = "append" }, { key = "e", label = "edit" }, { key = "j/k", label = "scroll" }, { key = "y", label = "copy" } }
+    hints_row:hints{ { key = "E", label = "nvim" }, { key = "a", label = "append" }, { key = "e", label = "edit" }, { key = "j/k", label = "scroll" }, { key = "y", label = "copy" } }
   else
     hints_row:hints{ { key = "j/k", label = "scroll" }, { key = "H", label = "hide" }, { key = "y", label = "copy" } }
   end
@@ -1424,6 +2028,34 @@ local function toggle_thing_switch_at(block, idx)
   local ws = (data.row and data.row.from) or block.state.workspace or ""
   local item = (block.cache.switch_rows or {})[idx]
   if not item then return end
+  if item.mode == "defaults_shared" then
+    local next_val = not (item.enabled == true)
+    bridge.request("set_defaults", {
+      workspace = ws,
+      thing = block.state.thing,
+      fields = { shared = next_val },
+    }, function(ok, err)
+      set_toast(block, ok and ("Shared → " .. tostring(next_val)) or tostring(err), not ok)
+    end)
+    return
+  elseif item.mode == "defaults_model" then
+    open_native_modal(block, "model", nil, {
+      target = "defaults",
+      workspace = ws,
+      thing = block.state.thing,
+      current_model = item.raw,
+      models = data.models,
+    }, "Default Model")
+    return
+  elseif item.mode == "defaults_location" then
+    open_native_modal(block, "location", nil, {
+      target = "defaults",
+      workspace = ws,
+      thing = block.state.thing,
+      current_location = item.raw,
+    }, "Default Working Folder")
+    return
+  end
   if item.mode == "bool_switch" then
     bridge.request("thing_set", { workspace = ws, thing = block.state.thing, kind = kind, patch = { [item.key] = not item.enabled } }, function(ok, err)
       set_toast(block, ok and (item.key .. " toggled") or tostring(err), not ok)
@@ -1459,6 +2091,21 @@ local function move_slash_sel(block, delta)
   return true
 end
 
+local function move_mention_sel(block, delta)
+  local txt = block.cache.composer.text or ""
+  local at_info = detect_at_mention(txt, block.cache.mention_dismissed_at, block.cache.pending_mentions)
+  if not at_info then return false end
+  local cands = block.cache.mention_cands or build_mention_candidates(block, at_info.query)
+  if not cands or #cands == 0 then return false end
+  local cur = block.cache.mention_sel or 1
+  local nxt = cur + delta
+  if nxt < 1 then nxt = #cands
+  elseif nxt > #cands then nxt = 1 end
+  block.cache.mention_sel = nxt
+  block:redraw()
+  return true
+end
+
 function M.register()
   rex.block_type{
     name = "com.enkelm.piroam.main",
@@ -1489,6 +2136,7 @@ function M.register()
         navigate_to(block, target)
       end, {
         get_session_data = function() return block.cache.session_data end,
+        get_entries = function() return combined_entries(block, block.cache.session_data) end,
         get_state = function()
           return {
             mode = block.state.mode,
@@ -1497,9 +2145,16 @@ function M.register()
             title = block.state.title,
             start_model = block.cache.start_model,
             start_thinking = block.cache.start_thinking,
+            start_folder = block.cache.start_folder,
+            start_machine = block.cache.start_machine,
           }
         end,
         apply_model = function(choice) apply_model_choice(block, choice) end,
+        apply_location = function(loc) apply_location_choice(block, loc) end,
+        set_start_project = function(proj)
+          block.cache.start_project = proj
+          block:redraw()
+        end,
         execute_add_pane = function(item) execute_add_pane(block, item) end,
         switch_conversation = function(conv_key, name, open_split)
           if open_split then
@@ -1535,6 +2190,7 @@ function M.register()
       navigate_to(block, initial)
     end,
     close = function(block)
+      save_current_draft(block)
       clear_active_sub(block)
       hub.unregister_main(block.id)
       bridge.off_status("main:" .. block.id)
@@ -1595,6 +2251,19 @@ function M.register()
           end
         end
 
+        -- Click on interactive `@mentions` popup row inserts mention immediately
+        if (mode == "chat" or mode == "start") and block.cache.mention_list then
+          local ok, idx = pcall(function() return block.cache.mention_list:at(x, y) end)
+          if ok and type(idx) == "number" and idx >= 1 then
+            local cands = block.cache.mention_cands or {}
+            local chosen = cands[idx]
+            if chosen and block.cache.mention_at_info then
+              accept_mention_candidate(block, chosen, block.cache.mention_at_info)
+              return
+            end
+          end
+        end
+
         -- Chat top tab bar '+' button -> native floating Add Pane window
         if mode == "chat" and in_rect(x, y, hit.tab_plus) then
           open_native_modal(block, "add_pane")
@@ -1611,6 +2280,10 @@ function M.register()
           end
           if in_rect(x, y, hit.warn_model) or in_rect(x, y, hit.model_footer) then
             open_native_modal(block, "model")
+            return
+          end
+          if in_rect(x, y, hit.location_footer) then
+            open_native_modal(block, "location")
             return
           end
           if in_rect(x, y, hit.figures_footer) and mode == "chat" then
@@ -1646,7 +2319,8 @@ function M.register()
               if c.id == "start" then navigate_to(block, { mode = "start" })
               elseif c.id == "inbox" then open_native_modal(block, "inbox", { mode = "inbox", title = "Inbox" })
               elseif c.id == "settings" then navigate_to(block, { mode = "settings", workspace = "", title = "Global Settings" })
-              elseif c.id == "search" then open_native_modal(block, "search", { mode = "search", title = "Search" }) end
+              elseif c.id == "search" then open_native_modal(block, "search", { mode = "search", title = "Search" })
+              elseif c.id == "plugins" then open_native_modal(block, "plugins") end
               return
             end
           end
@@ -1709,28 +2383,24 @@ function M.register()
         end
       end,
       ["ctrl+w"] = function(block)
-        if block.state.mode == "start" then
-          local rec = hub.rail_data and hub.rail_data.recentFolders or {}
-          local def = block.cache.start_folder or (rec[1] and rec[1].folder) or os.getenv("HOME") or "/"
-          local folder = block:input{ title = "Working folder", value = def }
-          if folder and folder ~= "" then
-            block.cache.start_folder = folder
-            local machines = hub.rail_data and hub.rail_data.machines or {}
-            block.cache.start_machine = (rec[1] and rec[1].machine) or (machines[1] and machines[1].machine) or nil
-            block:redraw()
-          end
+        local m = block.state.mode or "start"
+        if m == "chat" or m == "start" then
+          open_native_modal(block, "location")
         end
       end,
       ["ctrl+j"] = function(block)
         local m = block.state.mode or "start"
         if (m == "chat" or m == "start") and block.cache.composing then
-          move_slash_sel(block, 1)
+          if not move_slash_sel(block, 1) then
+            move_mention_sel(block, 1)
+          end
         end
       end,
       ["ctrl+k"] = function(block)
         local m = block.state.mode or "start"
         if (m == "chat" or m == "start") and block.cache.composing then
           if move_slash_sel(block, -1) then return end
+          if move_mention_sel(block, -1) then return end
         end
         if m == "start" then
           local root = hub.rail_data and hub.rail_data.workspaces and hub.rail_data.workspaces[""]
@@ -1774,23 +2444,15 @@ function M.register()
           set_toast(block, "When busy: " .. block.state.when_busy)
           return
         end
-        if (k == "ctrl+w" or (ev and ev.ctrl and k == "w")) and mode == "start" then
-          local rec = hub.rail_data and hub.rail_data.recentFolders or {}
-          local def = block.cache.start_folder or (rec[1] and rec[1].folder) or os.getenv("HOME") or "/"
-          local folder = block:input{ title = "Working folder", value = def }
-          if folder and folder ~= "" then
-            block.cache.start_folder = folder
-            local machines = hub.rail_data and hub.rail_data.machines or {}
-            block.cache.start_machine = (rec[1] and rec[1].machine) or (machines[1] and machines[1].machine) or nil
-            block:redraw()
-          end
+        if (k == "ctrl+w" or (ev and ev.ctrl and k == "w")) then
+          open_native_modal(block, "location")
           return
         end
         if (k == "ctrl+j" or (ev and ev.ctrl and k == "j")) and block.cache.composing then
-          if move_slash_sel(block, 1) then return end
+          if move_slash_sel(block, 1) or move_mention_sel(block, 1) then return end
         end
         if (k == "ctrl+k" or (ev and ev.ctrl and k == "k")) then
-          if block.cache.composing and move_slash_sel(block, -1) then return end
+          if block.cache.composing and (move_slash_sel(block, -1) or move_mention_sel(block, -1)) then return end
           if mode == "start" then
             local root = hub.rail_data and hub.rail_data.workspaces and hub.rail_data.workspaces[""]
             local projs = {}
@@ -1815,14 +2477,23 @@ function M.register()
         end
       end
 
-      -- Compose input routing for Chat & Start (with interactive /commands popup)
+      -- Compose input routing for Chat & Start (with interactive /commands & @mentions popups)
       if (mode == "chat" or mode == "start") and block.cache.composing then
         local txt = block.cache.composer.text or ""
         local slash_matches = match_slash_commands(txt, block.cache.slash_dismissed)
+        local at_info = (not slash_matches)
+          and detect_at_mention(txt, block.cache.mention_dismissed_at, block.cache.pending_mentions)
+          or nil
+        local mention_cands = at_info and (block.cache.mention_cands or build_mention_candidates(block, at_info.query)) or nil
 
         if ui.is_esc(ev) then
           if slash_matches then
             block.cache.slash_dismissed = true
+            block:redraw()
+            return
+          end
+          if at_info then
+            block.cache.mention_dismissed_at = at_info.start_pos
             block:redraw()
             return
           end
@@ -1840,6 +2511,12 @@ function M.register()
         elseif slash_matches and #slash_matches > 0 and k == "up" then
           move_slash_sel(block, -1)
           return
+        elseif at_info and mention_cands and #mention_cands > 0 and k == "down" then
+          move_mention_sel(block, 1)
+          return
+        elseif at_info and mention_cands and #mention_cands > 0 and k == "up" then
+          move_mention_sel(block, -1)
+          return
         elseif k == "tab" then
           if slash_matches and #slash_matches > 0 then
             local chosen = slash_matches[block.cache.slash_sel or 1] or slash_matches[1]
@@ -1849,8 +2526,21 @@ function M.register()
               block:redraw()
               return
             end
+          elseif at_info and mention_cands and #mention_cands > 0 then
+            local chosen = mention_cands[block.cache.mention_sel or 1] or mention_cands[1]
+            if chosen then
+              accept_mention_candidate(block, chosen, at_info)
+              return
+            end
           end
         elseif k == "enter" then
+          if at_info and mention_cands and #mention_cands > 0 then
+            local chosen = mention_cands[block.cache.mention_sel or 1] or mention_cands[1]
+            if chosen then
+              accept_mention_candidate(block, chosen, at_info)
+              return
+            end
+          end
           submit_chat_or_start(block)
           return
         else
@@ -1860,6 +2550,21 @@ function M.register()
           if next_txt ~= prev_txt then
             block.cache.slash_dismissed = false
             block.cache.slash_sel = 1
+            local next_at = detect_at_mention(next_txt, nil, block.cache.pending_mentions)
+            if next_at then
+              if block.cache.mention_dismissed_at and block.cache.mention_dismissed_at ~= next_at.start_pos then
+                block.cache.mention_dismissed_at = nil
+              end
+              if not block.cache.mention_dismissed_at then
+                block.cache.mention_sel = 1
+                schedule_mention_files_search(block, next_at.query)
+              end
+            else
+              block.cache.mention_dismissed_at = nil
+              block.cache.mention_files = nil
+              block.cache.mention_searching = false
+              block.cache.mention_search_gen = (block.cache.mention_search_gen or 0) + 1
+            end
           end
           block:redraw()
           return
@@ -1875,6 +2580,8 @@ function M.register()
           open_native_modal(block, "add_pane")
         elseif ch == "m" then
           open_native_modal(block, "model")
+        elseif ch == "S" then
+          open_native_modal(block, "steps")
         elseif ch == "$" then
           open_native_modal(block, "figures")
         elseif ch == "s" then
@@ -1933,25 +2640,7 @@ function M.register()
         elseif ch == "E" then
           load_earlier_messages(block)
         elseif ch == "w" then
-          local loc = block.cache.session_data and block.cache.session_data.location or {}
-          local machines = block.cache.session_data and block.cache.session_data.machines or {}
-          local rec = (block.cache.session_data and block.cache.session_data.recentFolders)
-            or (hub.rail_data and hub.rail_data.recentFolders) or {}
-          local m_id = loc.machine or (rec[1] and rec[1].machine) or (machines[1] and machines[1].machine)
-          if not m_id then set_toast(block, "No machine available", true) return end
-          local folder = block:input{
-            title = "Move session working folder",
-            value = loc.folder or (rec[1] and rec[1].folder) or os.getenv("HOME") or "/",
-          }
-          if folder and folder ~= "" then
-            bridge.request("set_location", {
-              session = block.state.session,
-              conversation = tostring(block.state.conversation or "1"),
-              location = { machine = m_id, folder = folder },
-            }, function(ok, err)
-              set_toast(block, ok and ("Folder → " .. ui.short_path(folder)) or tostring(err), not ok)
-            end)
-          end
+          open_native_modal(block, "location")
         elseif ch == "v" then
           block.state.detail_level = ((block.state.detail_level or 2) % 4) + 1
           refresh_transcript(block, false)
@@ -2003,7 +2692,8 @@ function M.register()
         if ch == "1" then navigate_to(block, { mode = "start" })
         elseif ch == "2" then open_native_modal(block, "inbox", { mode = "inbox", title = "Inbox" })
         elseif ch == "3" then navigate_to(block, { mode = "settings", workspace = "", title = "Global Settings" })
-        elseif ch == "4" then open_native_modal(block, "search", { mode = "search", title = "Search" }) end
+        elseif ch == "4" then open_native_modal(block, "search", { mode = "search", title = "Search" })
+        elseif ch == "5" then open_native_modal(block, "plugins") end
         return
       end
 
@@ -2098,7 +2788,7 @@ function M.register()
         local data = block.cache.thing_data or {}
         local kind = data.kind or block.state.kind or ""
         local ws = (data.row and data.row.from) or block.state.workspace or ""
-        if is_switch_kind(kind) then
+        if is_switch_kind(kind) or is_defaults_kind(kind) then
           local rows = block.cache.switch_rows or {}
           if ch == "j" or k == "down" then block.cache.list_sel = math.min(#rows, (block.cache.list_sel or 1) + 1); block:redraw(); return
           elseif ch == "k" or k == "up" then block.cache.list_sel = math.max(1, (block.cache.list_sel or 1) - 1); block:redraw(); return
@@ -2106,6 +2796,20 @@ function M.register()
             toggle_thing_switch_at(block, block.cache.list_sel or 1)
             return
           end
+        end
+        if (kind == "pi.markdown-documents.document" or kind == "pi.prompt.instructions") and ch == "E" then
+          local cur = kind == "pi.markdown-documents.document"
+            and (data.content and data.content.markdown or "")
+            or (data.content and data.content.state and data.content.state.text or "")
+          ui.open_nvim_editor(block, {
+            thing = block.state.thing,
+            kind = kind,
+            workspace = ws,
+            content = cur,
+            title = (data.row and data.row.name) or block.state.title or "doc",
+            on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+          })
+          return
         end
         if (kind == "pi.markdown-documents.document" or kind == "pi.prompt.instructions") and (ch == "a" or ch == "e") then
           local append = (ch == "a")

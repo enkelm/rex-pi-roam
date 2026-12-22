@@ -3,6 +3,8 @@
 -- Inbox approval requests, and generic metadata/state for any Thing kind.
 
 local bridge = require("rex-pi-roam.lib.bridge")
+local hub = require("rex-pi-roam.lib.hub")
+local modal = require("rex-pi-roam.lib.modal")
 local ui = require("rex-pi-roam.lib.ui")
 
 local M = {}
@@ -28,6 +30,35 @@ local function is_switch_kind(kind)
     or kind == "pi.prompt.skills"
     or kind == "pi.prompt.templates"
     or kind == "pi.tools.coding"
+end
+
+local function is_defaults_kind(kind)
+  return kind == "pi.sessions.defaults"
+end
+
+local function format_defaults_location(loc)
+  if type(loc) ~= "table" then return "Scratch (This device)" end
+  if loc.kind == "folder" and loc.location then
+    return ui.short_path(loc.location.folder or "")
+  elseif loc.kind == "scratch" then
+    return "Scratch (" .. tostring(loc.machine or "This device") .. ")"
+  end
+  return "Scratch (This device)"
+end
+
+local function build_defaults_rows(data)
+  local d = data and data.content and data.content.state and data.content.state.defaults or {}
+  local m = d.model
+  local model_str = "(none — choose model)"
+  if type(m) == "table" and m.model then
+    model_str = tostring(m.model) .. ((m.thinking and m.thinking ~= "off") and (" · " .. tostring(m.thinking)) or "")
+  end
+  return {
+    { key = "model",     mode = "defaults_model",    label = "Default Model",  desc = model_str,                       raw = m },
+    { key = "shared",    mode = "defaults_shared",   label = "Shared",         desc = d.shared == true and "true" or "false", enabled = d.shared == true },
+    { key = "location",  mode = "defaults_location", label = "Default Folder", desc = format_defaults_location(d.location), raw = d.location },
+    { key = "opensWith", mode = "readonly",          label = "Opens With",     desc = tostring(d.opensWith or "(default)") },
+  }
 end
 
 local function build_switch_rows(block)
@@ -186,7 +217,11 @@ local function subscribe_target(block)
       block.state.title = data.row.name
       block:set_title("π " .. data.row.name)
     end
-    block.cache.switch_rows = build_switch_rows(block)
+    if is_defaults_kind(data and data.kind or block.state.kind) then
+      block.cache.switch_rows = build_defaults_rows(data)
+    else
+      block.cache.switch_rows = build_switch_rows(block)
+    end
     block.cache.tv.text = format_thing_text(block)
     block:redraw()
   end)
@@ -201,6 +236,43 @@ local function toggle_selected_switch(block)
   local kind = data.kind or block.state.kind
   local ws = (data.row and data.row.from) or block.state.workspace or ""
   local thing = block.state.thing
+
+  if item.mode == "defaults_shared" then
+    local next_val = not (item.enabled == true)
+    bridge.request("set_defaults", {
+      workspace = ws,
+      thing = thing,
+      fields = { shared = next_val },
+    }, function(ok, err)
+      set_toast(block, ok and ("Shared → " .. tostring(next_val)) or ("Update failed: " .. tostring(err)), not ok)
+    end)
+    return
+  elseif item.mode == "defaults_model" then
+    hub.open_float(block.id, {
+      kind = "model",
+      label = "Default Model",
+      extra = {
+        target = "defaults",
+        workspace = ws,
+        thing = thing,
+        current_model = item.raw,
+        models = data.models,
+      },
+    }, modal.BOUNDS.model)
+    return
+  elseif item.mode == "defaults_location" then
+    hub.open_float(block.id, {
+      kind = "location",
+      label = "Default Working Folder",
+      extra = {
+        target = "defaults",
+        workspace = ws,
+        thing = thing,
+        current_location = item.raw,
+      },
+    }, modal.BOUNDS.location)
+    return
+  end
 
   if item.mode == "bool_switch" then
     local next_val = not item.enabled
@@ -311,12 +383,27 @@ function M.register()
       subscribe_target(block)
     end,
     close = function(block)
+      ui.stop_nvim_sync(block)
       bridge.unsubscribe("th:" .. block.id)
       bridge.unsubscribe("req:" .. block.id)
       bridge.off_status("th:" .. block.id)
     end,
+    on = {
+      mouse = function(block, ev)
+        if not ev then return end
+        local kind = ev.kind or ev.action or ev.type or ""
+        if kind ~= "press" or (ev.button ~= nil and ev.button ~= "left") then return end
+        if block.cache.list then
+          local ok, idx = pcall(function() return block.cache.list:at(tonumber(ev.x) or 0, tonumber(ev.y) or 0) end)
+          if ok and type(idx) == "number" and idx >= 1 then
+            block.cache.selected = idx
+            toggle_selected_switch(block)
+          end
+        end
+      end,
+    },
     key = function(block, ev)
-      local k = ev and ev.key or ""
+      local k, ch = ui.key_match(ev)
 
       if block.state.request and block.state.request ~= "" then
         if k == "a" then
@@ -336,36 +423,51 @@ function M.register()
       end
 
       local kind = (block.cache.data and block.cache.data.kind) or block.state.kind or ""
-      if is_switch_kind(kind) then
+      if is_switch_kind(kind) or is_defaults_kind(kind) then
         local rows = block.cache.switch_rows or {}
-        if k == "j" or k == "down" then
+        if ch == "j" or k == "down" then
           block.cache.selected = math.min(#rows, (block.cache.selected or 1) + 1)
           block:redraw()
           return
-        elseif k == "k" or k == "up" then
+        elseif ch == "k" or k == "up" then
           block.cache.selected = math.max(1, (block.cache.selected or 1) - 1)
           block:redraw()
           return
-        elseif k == "space" or k == " " or k == "enter" then
+        elseif k == "space" or ch == " " or k == "enter" then
           toggle_selected_switch(block)
           return
         end
       end
 
       if kind == "pi.markdown-documents.document" or kind == "pi.prompt.instructions" then
-        if k == "a" then
+        if ch == "a" then
           edit_text_thing(block, true)
           return
-        elseif k == "e" then
+        elseif ch == "e" then
           edit_text_thing(block, false)
+          return
+        elseif ch == "E" then
+          local data = block.cache.data or {}
+          local ws = (data.row and data.row.from) or block.state.workspace or ""
+          local cur = (kind == "pi.markdown-documents.document")
+            and (data.content and data.content.markdown or "")
+            or (data.content and data.content.state and data.content.state.text or "")
+          ui.open_nvim_editor(block, {
+            thing = block.state.thing,
+            kind = kind,
+            workspace = ws,
+            content = cur,
+            title = (data.row and data.row.name) or block.state.title or "doc",
+            on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+          })
           return
         end
       end
 
-      if k == "y" then
+      if ch == "y" then
         block:copy(block.cache.tv.text or block.state.thing or "")
         set_toast(block, "Copied to clipboard")
-      elseif k == "H" and block.state.thing ~= "" then
+      elseif ch == "H" and block.state.thing ~= "" then
         local row = block.cache.data and block.cache.data.row
         local next_hidden = not (row and row.hidden == true)
         bridge.request("hide_thing", {
@@ -375,7 +477,7 @@ function M.register()
         }, function(ok, err)
           set_toast(block, ok and (next_hidden and "Disabled here" or "Enabled here") or ("Failed: " .. tostring(err)), not ok)
         end)
-      elseif k == "q" then
+      elseif ch == "q" then
         block:close()
       else
         block.cache.tv:key(ev)
@@ -423,26 +525,31 @@ function M.register()
         mid, toast_area = mid:cut_bottom(1)
       end
 
-      if is_switch_kind(kind) and #(block.cache.switch_rows or {}) > 0 then
+      block.cache.list = nil
+      if (is_switch_kind(kind) or is_defaults_kind(kind)) and #(block.cache.switch_rows or {}) > 0 then
         local rows = block.cache.switch_rows
         local items = {}
         for _, r in ipairs(rows) do
           local check
           if r.mode == "readonly" then
             check = st.dim("  ·  ")
+          elseif r.mode == "defaults_model" then
+            check = st.model_name("  ◈  ")
+          elseif r.mode == "defaults_location" then
+            check = st.location("  🖥  ")
           elseif r.enabled then
             check = st.ok_bold("[ ✓ ]")
           else
             check = st.err("[   ]")
           end
-          items[#items + 1] = { check, r.label, st.dim(r.desc) }
+          items[#items + 1] = { check, st.bold(r.label), (r.mode == "defaults_model" and st.model_name or r.mode == "defaults_location" and st.location or st.dim)(r.desc) }
         end
-        mid:list{
+        block.cache.list = mid:list{
           items = items,
           columns = {
             { title = "State", width = 6 },
-            { title = "Setting", width = "auto" },
-            { title = "Value", width = 14 },
+            { title = "Setting", width = 18 },
+            { title = "Value", width = "auto" },
           },
           selected = block.cache.selected or 1,
         }
@@ -454,9 +561,9 @@ function M.register()
         toast_area:print(1, 1, (block.cache.toast_err and st.err or st.ok)(block.cache.toast))
       end
 
-      if is_switch_kind(kind) then
+      if is_switch_kind(kind) or is_defaults_kind(kind) then
         hints_area:hints{
-          { key = "Space/↵", label = "toggle" },
+          { key = "Space/↵", label = is_defaults_kind(kind) and "edit/toggle" or "toggle" },
           { key = "j/k", label = "move" },
           { key = "H", label = "hide here" },
           { key = "y", label = "copy" },
@@ -464,6 +571,7 @@ function M.register()
         }
       elseif kind == "pi.markdown-documents.document" or kind == "pi.prompt.instructions" then
         hints_area:hints{
+          { key = "E", label = "nvim" },
           { key = "a", label = "append" },
           { key = "e", label = "edit" },
           { key = "j/k", label = "scroll" },

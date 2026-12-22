@@ -8,7 +8,7 @@ local ui = require("rex-pi-roam.lib.ui")
 local M = {}
 
 local main_blocks = {}  -- block_id -> { block, navigate, actions }
-local rail_blocks = {}  -- block_id -> block
+local rail_blocks = {}  -- block_id -> { block, actions }
 local active_main_id = nil
 
 -- Active native floating modal state
@@ -16,16 +16,56 @@ local active_float = nil   -- { session_id, window_id, layer_id, block_id, sourc
 local modal_blocks = {}    -- block_id -> block
 local pending_spec = nil   -- transient spec passed synchronously to modal create()
 
+-- Per-session composer drafts: key (session_id or "__start__") -> { text = "...", pending_mentions = { ... } }
+M.drafts = {}
+
 -- Cached global rail data (shared with Start / Home / Settings / Search / Modals)
 M.rail_data = nil
 M.active_target = { mode = "start" }
 
-function M.register_rail(block)
-  rail_blocks[block.id] = block
+function M.save_draft(key, text, pending_mentions)
+  if not key or key == "" then return end
+  local t = tostring(text or "")
+  local pm = {}
+  if type(pending_mentions) == "table" then
+    for i, m in ipairs(pending_mentions) do pm[i] = m end
+  end
+  if t == "" and #pm == 0 then
+    M.drafts[key] = nil
+  else
+    M.drafts[key] = { text = t, pending_mentions = pm }
+  end
+end
+
+function M.load_draft(key)
+  if not key or key == "" then return "", {} end
+  local d = M.drafts[key]
+  if not d then return "", {} end
+  local pm = {}
+  for i, m in ipairs(d.pending_mentions or {}) do pm[i] = m end
+  return tostring(d.text or ""), pm
+end
+
+function M.clear_draft(key)
+  if key and key ~= "" then
+    M.drafts[key] = nil
+  end
+end
+
+function M.register_rail(block, actions)
+  rail_blocks[block.id] = { block = block, actions = actions or {} }
 end
 
 function M.unregister_rail(block_id)
   rail_blocks[block_id] = nil
+end
+
+function M.get_rail(block_id)
+  if block_id and rail_blocks[block_id] then
+    return rail_blocks[block_id]
+  end
+  local _, entry = next(rail_blocks)
+  return entry
 end
 
 function M.register_main(block, navigate_fn, actions)
@@ -92,8 +132,10 @@ function M.set_rail_data(data)
 end
 
 function M.redraw_rails()
-  for _, b in pairs(rail_blocks) do
-    pcall(function() b:redraw() end)
+  for _, entry in pairs(rail_blocks) do
+    if entry and entry.block then
+      pcall(function() entry.block:redraw() end)
+    end
   end
 end
 
@@ -104,9 +146,9 @@ function M.defer_on_workspace(fn)
     entry.block:after(0, fn)
     return
   end
-  local _, rblk = next(rail_blocks)
-  if rblk then
-    rblk:after(0, fn)
+  local _, rentry = next(rail_blocks)
+  if rentry and rentry.block then
+    rentry.block:after(0, fn)
     return
   end
   fn()

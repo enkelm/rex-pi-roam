@@ -713,12 +713,23 @@ function M.build_chat_lines(opts)
 
     elseif e.role == "tool" then
       if detail_level >= 4 then
-        local icon = e.isError and "✕" or "✓"
+        local status = e.status or (e.isError and "error" or "done")
+        local icon = (status == "error" and "✕")
+          or ((status == "interrupted" or status == "cancelled") and "◌")
+          or "✓"
+        local icon_st = (status == "error" and st.tool_err)
+          or ((status == "interrupted" or status == "cancelled") and st.warn)
+          or st.tool_ok
         local dur = ui.format_duration(e.durationMs)
+        local ncalls = type(e.nestedCalls) == "table" and #e.nestedCalls or 0
+        local meta = {}
+        if dur ~= "" then meta[#meta + 1] = dur end
+        if ncalls > 0 then meta[#meta + 1] = tostring(ncalls) .. " call" .. (ncalls == 1 and "" or "s") end
+        if status == "interrupted" or status == "cancelled" then meta[#meta + 1] = status end
         lines[#lines + 1] = {
-          seg("  " .. icon .. " ", e.isError and st.tool_err or st.tool_ok),
+          seg("  " .. icon .. " ", icon_st),
           seg(e.toolName or "tool", st.tool_name),
-          seg(dur ~= "" and (" (" .. dur .. ")") or "", st.tool_dim),
+          seg(#meta > 0 and (" (" .. table.concat(meta, " · ") .. ")") or "", st.tool_dim),
         }
         if e.text and e.text ~= "" then
           local wrapped = ui.wrap_lines(e.text, col_width - 6)
@@ -818,6 +829,22 @@ function M.build_chat_lines(opts)
       seg(spin .. " " .. status_label, st.spinner),
       seg(elapsed_str, st.dim),
     }
+    if live.nestedTools and #live.nestedTools > 0 and detail_level >= 2 then
+      local start_n = math.max(1, #live.nestedTools - 4)
+      for ni = start_n, #live.nestedTools do
+        local nt = live.nestedTools[ni]
+        local nst = nt.status or "running"
+        local nic, nst_s
+        if nst == "done" then nic, nst_s = "✓", st.tool_ok
+        elseif nst == "error" then nic, nst_s = "✕", st.tool_err
+        else nic, nst_s = spin, st.spinner end
+        lines[#lines + 1] = {
+          seg("    " .. nic .. " ", nst_s),
+          seg(tostring(nt.name or "tool"), st.tool_name),
+          seg(nt.summary and nt.summary.durationMs and (" · " .. ui.format_duration(nt.summary.durationMs)) or "", st.dim),
+        }
+      end
+    end
     lines[#lines + 1] = empty_line()
   end
 
@@ -845,6 +872,144 @@ function M.build_chat_lines(opts)
       }))
       lines[#lines + 1] = empty_line()
     end
+  end
+
+  return lines
+end
+
+-- Build styled detail lines for the Floating Steps Inspector modal (`lib/modal.lua`).
+function M.build_step_detail_lines(step, col_width)
+  local st = ui.styles
+  local cw = math.max(28, math.floor(col_width or 76) - 2)
+  local lines = {}
+  if not step then
+    lines[1] = { seg("Select a tool step above to inspect its input, nested calls, output, and diagnostics.", st.dim) }
+    return lines
+  end
+
+  local status = step.status or "done"
+  local s_icon, s_st
+  if status == "done" then s_icon, s_st = "✓ done", st.tool_ok
+  elseif status == "error" then s_icon, s_st = "✕ error", st.tool_err
+  elseif status == "interrupted" then s_icon, s_st = "◌ interrupted", st.warn_bold
+  elseif status == "cancelled" then s_icon, s_st = "◌ cancelled", st.warn
+  else s_icon, s_st = "⠋ running", st.spinner end
+
+  local hdr_spans = {
+    seg(tostring(step.name or "tool"), st.tool_name),
+    seg("  ", st.plain),
+    seg(s_icon, s_st),
+  }
+  local dur = ui.format_duration(step.durationMs)
+  if dur ~= "" then
+    hdr_spans[#hdr_spans + 1] = seg("  · " .. dur, st.dim)
+  end
+  if step.callId and step.callId ~= "" then
+    hdr_spans[#hdr_spans + 1] = seg("  #" .. tostring(step.callId):sub(-8), st.dim)
+  end
+  lines[#lines + 1] = hdr_spans
+  lines[#lines + 1] = empty_line()
+
+  -- 1. Input / Script
+  local is_codemode = (step.name == "codemode") and type(step.arguments) == "table" and type(step.arguments.code) == "string"
+  lines[#lines + 1] = { seg(is_codemode and "▸ Script" or "▸ Input", st.h2) }
+  if is_codemode then
+    local fenced = "```js\n" .. step.arguments.code .. "\n```"
+    push_all(lines, M.render_markdown(fenced, cw))
+  elseif step.arguments ~= nil then
+    local pretty = ui.pretty_json(step.arguments)
+    for _, wl in ipairs(ui.wrap_lines(pretty, cw - 2)) do
+      lines[#lines + 1] = { seg("  " .. wl, st.code_body) }
+    end
+  else
+    lines[#lines + 1] = { seg("  (no input arguments)", st.dim) }
+  end
+  lines[#lines + 1] = empty_line()
+
+  -- 2. Nested calls (committed codemode calls + live nestedTools)
+  local nested = step.nestedCalls or {}
+  if #nested > 0 then
+    lines[#lines + 1] = { seg("▸ Nested Calls (" .. tostring(#nested) .. ")", st.h2) }
+    for idx, nc in ipairs(nested) do
+      local nst = nc.status or "done"
+      local nic, nst_s
+      if nst == "done" then nic, nst_s = "✓", st.tool_ok
+      elseif nst == "error" then nic, nst_s = "✕", st.tool_err
+      elseif nst == "parked" then nic, nst_s = "⏸", st.warn
+      else nic, nst_s = "⠋", st.spinner end
+      local ndur = ui.format_duration(nc.durationMs)
+      local row_spans = {
+        seg("  " .. nic .. " ", nst_s),
+        seg(tostring(nc.name or "call"), st.tool_name),
+      }
+      if ndur ~= "" then
+        row_spans[#row_spans + 1] = seg(" · " .. ndur, st.dim)
+      end
+      if nc.subject and type(nc.subject) == "table" then
+        local s_hint = nc.subject.path or nc.subject.name or nc.subject.title or nc.subject.session or nc.subject.thing
+        if s_hint then
+          row_spans[#row_spans + 1] = seg(" · " .. tostring(s_hint), st.link)
+        end
+      elseif type(nc.subject) == "string" and nc.subject ~= "" then
+        row_spans[#row_spans + 1] = seg(" · " .. nc.subject, st.link)
+      end
+      lines[#lines + 1] = row_spans
+
+      local arg_str = nc.args
+      if type(arg_str) == "table" then arg_str = ui.pretty_json(arg_str) end
+      if type(arg_str) == "string" and arg_str ~= "" and arg_str ~= "{}" then
+        local flat = arg_str:gsub("%s+", " ")
+        for _, wl in ipairs(ui.wrap_lines(flat:sub(1, 240), cw - 6)) do
+          lines[#lines + 1] = { seg("      " .. wl, st.dim) }
+        end
+      end
+      if nc.error and nc.error ~= "" then
+        for _, wl in ipairs(ui.wrap_lines("Error: " .. tostring(nc.error), cw - 6)) do
+          lines[#lines + 1] = { seg("      " .. wl, st.err) }
+        end
+      elseif nc.output and nc.output ~= "" then
+        local out_lines = ui.wrap_lines(tostring(nc.output), cw - 6)
+        local cap = math.min(#out_lines, 6)
+        for oi = 1, cap do
+          lines[#lines + 1] = { seg("      " .. out_lines[oi], st.dim) }
+        end
+        if #out_lines > cap then
+          lines[#lines + 1] = { seg("      … (" .. tostring(#out_lines - cap) .. " more lines)", st.dim) }
+        end
+      end
+      if idx < #nested then
+        lines[#lines + 1] = empty_line()
+      end
+    end
+    lines[#lines + 1] = empty_line()
+  end
+
+  -- 3. Output
+  lines[#lines + 1] = { seg("▸ Output", st.h2) }
+  if step.output and step.output ~= "" then
+    local out_st = (status == "error") and st.err or st.plain
+    for _, wl in ipairs(ui.wrap_lines(tostring(step.output), cw - 2)) do
+      lines[#lines + 1] = { seg("  " .. wl, out_st) }
+    end
+  else
+    lines[#lines + 1] = { seg(status == "running" and "  (running…)" or "  (no output)", st.dim) }
+  end
+  lines[#lines + 1] = empty_line()
+
+  -- 4. Diagnostics / Errors
+  local diags = step.diagnostics or {}
+  if #diags > 0 then
+    lines[#lines + 1] = { seg("▸ Diagnostics (" .. tostring(#diags) .. ")", st.h2) }
+    for _, d in ipairs(diags) do
+      local code = type(d) == "table" and (d.code or d.kind or "diag") or "info"
+      local msg = type(d) == "table" and (d.message or d.detail or d.text or ui.pretty_json(d)) or tostring(d)
+      local d_st = (code == "interrupted" or code == "aborted" or code == "abandoned") and st.warn_bold or st.err_bold
+      lines[#lines + 1] = {
+        seg("  [" .. tostring(code) .. "] ", d_st),
+        seg(tostring(msg), st.plain),
+      }
+    end
+    lines[#lines + 1] = empty_line()
   end
 
   return lines

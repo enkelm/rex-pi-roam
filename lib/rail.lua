@@ -541,7 +541,17 @@ function M.register()
       block.cache.rows = {}
 
       block:set_title("Pi Roam")
-      hub.register_rail(block)
+      hub.register_rail(block, {
+        set_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+        toggle_project = function(ws_id)
+          if not ws_id or ws_id == "" then return end
+          local exp = block.state.expanded or {}
+          exp[ws_id] = not exp[ws_id]
+          block.state.expanded = exp
+          sync_expanded(block)
+          block:redraw()
+        end,
+      })
 
       bridge.on_status("rail:" .. block.id, function()
         block:redraw()
@@ -697,6 +707,14 @@ function M.register()
         if r and r.kind == "project" then ws, name = r.workspace, r.name
         elseif r and r.kind == "session" then ws, name = r.session, r.name end
         hub.navigate(block.id, { mode = "settings", workspace = ws, title = name .. " Settings" })
+      elseif ch == "X" then
+        open_float_or_nav(block, "plugins")
+      elseif ch == "." and r and (r.kind == "session" or r.kind == "project" or r.kind == "thing" or r.kind == "archived") then
+        hub.open_float(block.id, {
+          kind = "rail_menu",
+          label = "⋯ " .. tostring(r.name or "Actions"),
+          extra = { row = r },
+        }, modal.BOUNDS.rail_menu)
       elseif ch == "L" then
         local cur = block.state.things_mode or "none"
         local next_idx = 1

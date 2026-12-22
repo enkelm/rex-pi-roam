@@ -184,23 +184,52 @@ function parseEntryRecord(rec) {
     };
   }
 
-  if (kind === "pi.toolResult") {
+  if (kind === "pi.tool-result" || kind === "pi.toolResult") {
     const msg = model[0] || {};
-    const content = Array.isArray(msg.content) ? msg.content : [];
-    const outText = content
+    const rawContent = Array.isArray(msg.content) ? msg.content : [];
+    const diagnostics = Array.isArray(data.diagnostics) ? data.diagnostics : [];
+    const ownContent = diagnostics.length > 0 ? rawContent.slice(0, -1) : rawContent;
+    let outText = ownContent
       .map((p) => (typeof p === "string" ? p : p?.text || (p?.type === "image" ? "[image]" : "")))
       .filter(Boolean)
       .join("\n")
       .trim();
+
+    const lastDiagCode = diagnostics.length > 0 ? diagnostics[diagnostics.length - 1]?.code : undefined;
+    let status;
+    if (lastDiagCode === "interrupted") status = "interrupted";
+    else if (lastDiagCode === "aborted" || lastDiagCode === "abandoned") status = "cancelled";
+    else status = msg.isError === true ? "error" : "done";
+
+    const toolName = msg.toolName || "tool";
+    let nestedCalls = [];
+    if (toolName === "codemode") {
+      outText = outText.replace(/^Script (?:completed|failed)\nWall time [\d.]+ seconds\nOutput:(?:\n\n?|$)/, "").trim();
+      if (Array.isArray(msg.details?.calls)) {
+        nestedCalls = msg.details.calls.map((c) => ({
+          id: c?.id ?? null,
+          name: c?.name || "call",
+          args: typeof c?.args === "string" ? c.args : (c?.args !== undefined ? JSON.stringify(c.args) : ""),
+          status: c?.status === "ok" ? "done" : (c?.status || "done"),
+          durationMs: Number(c?.durationMs || 0),
+          error: c?.error ? String(c.error) : "",
+          subject: safeClone(c?.subject) ?? null,
+        }));
+      }
+    }
+
     return {
       id,
       kind,
       role: "tool",
       toolCallId: msg.toolCallId || "",
-      toolName: msg.toolName || "tool",
-      isError: msg.isError === true,
+      toolName,
+      isError: status === "error" || msg.isError === true,
+      status,
       durationMs: msg.durationMs || 0,
-      text: outText.slice(0, 4000),
+      text: outText.slice(0, 12000),
+      diagnostics: safeClone(diagnostics) || [],
+      nestedCalls,
       timestamp: msg.timestamp || null,
     };
   }
@@ -340,9 +369,27 @@ function summarizeLive(view, parsedEntries) {
   const activeTools = (live.tools || []).map((t) => ({
     callId: t.callId,
     name: t.name,
+    arguments: safeClone(t.arguments),
     status: t.status,
-    output: typeof t.output === "string" ? t.output.slice(-600) : "",
+    output: typeof t.output === "string" ? t.output.slice(-2000) : "",
   }));
+  const nestedTools = (Array.isArray(live.nestedTools) ? live.nestedTools : []).map((nt) => {
+    const cid = nt?.callId || "";
+    const parentCallId = nt?.parentCallId || (cid.includes("/") ? cid.split("/")[0] : "");
+    const resolvedStatus =
+      nt?.summary !== undefined
+        ? (nt.summary?.isError ? "error" : "done")
+        : (nt?.status === "sleeping" || nt?.status === "waiting" ? "parked" : (nt?.status || "running"));
+    return {
+      callId: cid,
+      parentCallId,
+      name: nt?.name || "tool",
+      arguments: safeClone(nt?.arguments),
+      status: resolvedStatus,
+      output: typeof nt?.output === "string" ? nt.output.slice(-2000) : "",
+      summary: safeClone(nt?.summary) || null,
+    };
+  });
   const queued = (inbox.items || [])
     .filter((it) => it && (it.mode === "steer" || it.mode === "followUp"))
     .map((it) => ({
@@ -368,6 +415,7 @@ function summarizeLive(view, parsedEntries) {
     streamingCalls,
     streamingTimestamp,
     activeTools,
+    nestedTools,
     queued,
   };
 }
@@ -387,6 +435,7 @@ async function main() {
   const providers = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/providers/contract.js");
   const providersOwn = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/providers/own.js").catch(() => ({}));
   const environments = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/environments/contract.js");
+  const filesMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/files/contract.js").catch(() => ({}));
   const searchMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/search/contract.js").catch(() => ({}));
   const sessionsOwn = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/sessions/own.js").catch(() => ({}));
 
@@ -1128,6 +1177,47 @@ async function main() {
       entry.stop = async () => { try { reqRef.release?.(); } catch {} };
       return;
     }
+
+    // 6. PLUGINS manager subscription (ControlPlugins)
+    if (type === "plugins") {
+      if (!control.ControlPlugins) throw new Error("ControlPlugins contract unavailable");
+      const ref = await holdAndGet(control.ControlPlugins, {});
+      const watches = [];
+      let status = safeClone(ref.status?.value ?? null);
+      let plugins = [];
+      let failing = [];
+      let toApply = Number(ref.toApply?.value ?? 0);
+      let updates = safeClone(ref.updates?.value ?? null);
+      let supervised = Boolean(ref.supervised?.value);
+      let debounce = null;
+
+      const pushNow = () => {
+        if (debounce) clearTimeout(debounce);
+        debounce = setTimeout(() => {
+          debounce = null;
+          emit({
+            event: "plugins",
+            sub: subId,
+            data: { status, plugins, failing, toApply, updates, supervised },
+          });
+        }, 40);
+      };
+
+      if (ref.status) watches.push(await startWatch(ref.status, ctx, (v) => { status = safeClone(v); pushNow(); }));
+      if (ref.plugins) watches.push(await startWatch(ref.plugins, ctx, (v) => { plugins = safeClone(v?.rows ?? v ?? []) || []; pushNow(); }));
+      if (ref.failing) watches.push(await startWatch(ref.failing, ctx, (v) => { failing = safeClone(v?.rows ?? v ?? []) || []; pushNow(); }));
+      if (ref.toApply) watches.push(await startWatch(ref.toApply, ctx, (v) => { toApply = Number(v ?? 0); pushNow(); }));
+      if (ref.updates) watches.push(await startWatch(ref.updates, ctx, (v) => { updates = safeClone(v); pushNow(); }));
+      if (ref.supervised) watches.push(await startWatch(ref.supervised, ctx, (v) => { supervised = Boolean(v); pushNow(); }));
+      pushNow();
+
+      entry.stop = async () => {
+        if (debounce) clearTimeout(debounce);
+        for (const w of watches) await w.stop();
+        try { ref.release?.(); } catch {}
+      };
+      return;
+    }
   }
 
   async function handleCommand(msg) {
@@ -1220,6 +1310,73 @@ async function main() {
         const wsRef = await holdAndGet(Workspace, { workspace: args.parent ?? PI_WORKSPACE });
         try { await wsRef.removeWorkspace({ workspace: args.workspace }, ctx); return reply(true, { ok: true }); }
         finally { wsRef.release?.(); }
+      }
+      if (op === "move_workspace") {
+        const parentWs = await resolveConcreteWorkspace(args.parent ?? PI_WORKSPACE);
+        const destWs = await resolveConcreteWorkspace(args.to ?? PI_WORKSPACE);
+        const wsRef = await holdAndGet(Workspace, { workspace: parentWs });
+        try {
+          const res = await wsRef.moveWorkspace({ workspace: args.workspace, to: destWs }, ctx);
+          return reply(true, res ?? { ok: true });
+        } finally { wsRef.release?.(); }
+      }
+      if (op === "move_thing") {
+        const destWs = await resolveConcreteWorkspace(args.to ?? PI_WORKSPACE);
+        const fromWs = await resolveConcreteWorkspace(args.from ?? PI_WORKSPACE);
+        const wsRef = await holdAndGet(Workspace, { workspace: destWs });
+        try {
+          await wsRef.moveThing({ thing: args.thing, from: fromWs }, ctx);
+          return reply(true, { ok: true });
+        } finally { wsRef.release?.(); }
+      }
+
+      if (op === "files_search") {
+        if (!filesMod.Files) throw new Error("Files contract unavailable");
+        const concreteWs = await resolveConcreteWorkspace(args.workspace ?? PI_WORKSPACE);
+        const ref = await holdAndGet(filesMod.Files, {
+          workspace: concreteWs,
+          machine: args.machine,
+        });
+        try {
+          const payload = {
+            folder: String(args.folder || ""),
+            query: String(args.query || ""),
+          };
+          if (args.only) payload.only = args.only;
+          const res = await ref.search(payload, ctx);
+          return reply(true, res);
+        } finally { ref.release?.(); }
+      }
+
+      if (op === "plugin_switch") {
+        if (!control.ControlPlugins) throw new Error("ControlPlugins contract unavailable");
+        const ref = await holdAndGet(control.ControlPlugins, {});
+        try {
+          const name = String(args.plugin || (Array.isArray(args.plugins) ? args.plugins[0] : "") || "");
+          if (!name) throw new Error("plugin name is required");
+          const res = await ref.switch({
+            plugins: [name],
+            on: Boolean(args.on),
+            others: args.others || "ask",
+          }, ctx);
+          return reply(true, res);
+        } finally { ref.release?.(); }
+      }
+      if (op === "plugin_apply") {
+        if (!control.ControlPlugins) throw new Error("ControlPlugins contract unavailable");
+        const ref = await holdAndGet(control.ControlPlugins, {});
+        try {
+          const res = await ref.apply({}, ctx);
+          return reply(true, res);
+        } finally { ref.release?.(); }
+      }
+      if (op === "plugin_check_updates") {
+        if (!control.ControlPlugins) throw new Error("ControlPlugins contract unavailable");
+        const ref = await holdAndGet(control.ControlPlugins, {});
+        try {
+          const res = await ref.checkUpdates({}, ctx);
+          return reply(true, res);
+        } finally { ref.release?.(); }
       }
 
       if (op === "pin_session") {
@@ -1330,8 +1487,29 @@ async function main() {
           conversation: String(args.conversation || "1"),
         });
         try {
+          let parts;
+          if (Array.isArray(args.parts) && args.parts.length > 0) {
+            parts = args.parts
+              .map((p) => {
+                if (typeof p === "string") return p;
+                if (p && typeof p === "object" && p.kind === "mention" && p.type) {
+                  const lbl = String(p.label || "").trim().slice(0, 4096) || "item";
+                  return {
+                    kind: "mention",
+                    type: String(p.type),
+                    subject: p.subject,
+                    label: lbl,
+                  };
+                }
+                return null;
+              })
+              .filter((p) => p !== null);
+            if (parts.length === 0) parts = [String(args.text || "")];
+          } else {
+            parts = [String(args.text || "")];
+          }
           const res = await ref.submit({
-            parts: [String(args.text || "")],
+            parts,
             whenBusy: args.whenBusy || "steer",
             to: args.to || "agent",
             requestId: args.requestId || crypto.randomUUID(),

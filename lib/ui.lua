@@ -438,6 +438,147 @@ function M.open_rex_files(anchor_block_id, folder)
   })
 end
 
+local function read_file_mtime(path)
+  local r = rex.exec({ "/usr/bin/stat", "-f", "%m", path }, { timeout = 2 })
+  if r and r.ok and r.stdout then
+    local m = r.stdout:match("(%d+)")
+    if m then return m end
+  end
+  local r2 = rex.exec({ "/bin/sh", "-c", 'stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null', "_", path }, { timeout = 2 })
+  if r2 and r2.ok and r2.stdout then
+    return r2.stdout:match("(%d+)")
+  end
+  return nil
+end
+
+local function resolve_editor_bin()
+  local path_env = rex.exec.login_path()
+  local r = rex.exec({ "/bin/sh", "-c", "command -v nvim" }, {
+    env = { PATH = path_env },
+    timeout = 2,
+  })
+  if r and r.ok and r.stdout then
+    local bin = r.stdout:gsub("%s+$", "")
+    if bin ~= "" then return bin end
+  end
+  local env_ed = os.getenv("EDITOR") or os.getenv("VISUAL") or ""
+  if env_ed ~= "" then
+    local tok = env_ed:match("^%s*(%S+)")
+    if tok and tok ~= "" then
+      local r2 = rex.exec({ "/bin/sh", "-c", 'command -v "$1"', "_", tok }, {
+        env = { PATH = path_env },
+        timeout = 2,
+      })
+      if r2 and r2.ok and r2.stdout then
+        local bin = r2.stdout:gsub("%s+$", "")
+        if bin ~= "" then return bin end
+      end
+      return tok
+    end
+  end
+  return "nvim"
+end
+
+function M.stop_nvim_sync(block)
+  if block and block.cache and block.cache.nvim_sync_timer then
+    pcall(function() block.cache.nvim_sync_timer:stop() end)
+    block.cache.nvim_sync_timer = nil
+    block.cache.nvim_sync_path = nil
+  end
+end
+
+-- Write a Markdown document or Instructions Thing to /tmp/rex-piroam-edit-<thing>.md,
+-- launch a real native Rex terminal running Neovim beside the pane, and auto-sync saves back to Pi Roam.
+function M.open_nvim_editor(block, opts)
+  opts = opts or {}
+  local bridge = require("rex-pi-roam.lib.bridge")
+  local kind = opts.kind or ""
+  local thing_id = tostring(opts.thing or "doc")
+  local workspace = opts.workspace or ""
+  local content = tostring(opts.content or "")
+  local on_toast = opts.on_toast or function() end
+
+  local safe_id = thing_id:gsub("[^%w%-_]", "_")
+  local tmp_path = "/tmp/rex-piroam-edit-" .. safe_id .. ".md"
+
+  local f, ferr = io.open(tmp_path, "wb")
+  if not f then
+    on_toast("Failed to create temp file: " .. tostring(ferr), true)
+    return false
+  end
+  f:write(content)
+  f:close()
+
+  local editor_bin = resolve_editor_bin()
+  local label = "nvim · " .. tostring(opts.title or "doc")
+  local res, err = M.open_split(block.id, "com.superlogical.terminal.shell", label, {
+    command = { editor_bin, tmp_path },
+  }, {
+    direction = "horizontal",
+    side = "after",
+    ratio = 0.50,
+    focus = true,
+  })
+  if not res then
+    on_toast("Could not launch Neovim: " .. tostring(err), true)
+    return false
+  end
+
+  M.stop_nvim_sync(block)
+  local last_mtime = read_file_mtime(tmp_path)
+  local last_content = content
+  local saving = false
+
+  block.cache.nvim_sync_path = tmp_path
+  block.cache.nvim_sync_timer = block:every(0.8, function()
+    if saving then return end
+    local mtime = read_file_mtime(tmp_path)
+    if not mtime or mtime == last_mtime then return end
+    last_mtime = mtime
+
+    local rf = io.open(tmp_path, "rb")
+    if not rf then return end
+    local new_text = rf:read("*a")
+    rf:close()
+    if new_text == nil or new_text == last_content then return end
+
+    saving = true
+    last_content = new_text
+    if kind == "pi.markdown-documents.document" then
+      bridge.request("doc_write", {
+        workspace = workspace,
+        thing = thing_id,
+        markdown = new_text,
+      }, function(ok, werr)
+        saving = false
+        if ok then
+          on_toast("Synced from Neovim", false)
+        else
+          on_toast("Neovim sync failed: " .. tostring(werr), true)
+        end
+      end)
+    elseif kind == "pi.prompt.instructions" then
+      bridge.request("instructions_set", {
+        workspace = workspace,
+        thing = thing_id,
+        text = new_text,
+      }, function(ok, werr)
+        saving = false
+        if ok then
+          on_toast("Synced from Neovim", false)
+        else
+          on_toast("Neovim sync failed: " .. tostring(werr), true)
+        end
+      end)
+    else
+      saving = false
+    end
+  end)
+
+  on_toast("Opened in Neovim (auto-sync on :w)", false)
+  return true
+end
+
 function M.pretty_json(val, indent)
   indent = indent or 0
   local pad = string.rep("  ", indent)
