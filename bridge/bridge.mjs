@@ -1710,10 +1710,35 @@ async function main() {
         const ws = await resolveConcreteWorkspace(args.workspace ?? PI_WORKSPACE);
         const baseUrl = baseUrlOf();
         const thingId = args.thing ? String(args.thing) : "";
-        const url = thingId
+        let kind = args.kind ? String(args.kind) : "";
+        if (thingId && !kind) {
+          try {
+            const tl = await holdAndGet(ThingsList, { workspace: ws, kind: "", from: "" });
+            try {
+              const tw = await tl.list.watch(ctx);
+              const rows = tw.value?.rows || tw.value || [];
+              await tw.stop?.();
+              const match = rows.find((r) => r && r.thing === thingId);
+              if (match?.kind) kind = String(match.kind);
+            } finally {
+              tl.release?.();
+            }
+          } catch {}
+        }
+        let url = thingId
           ? `${baseUrl}/at/w/${encodeURIComponent(ws)}/t/${encodeURIComponent(thingId)}`
           : `${baseUrl}/at/w/${encodeURIComponent(ws)}`;
-        return reply(true, { url, baseUrl, workspace: ws, thing: thingId || null });
+        if (thingId && kind === "pi.canvas.board") {
+          url += "?view=pi.canvas.board";
+        }
+        return reply(true, {
+          url,
+          baseUrl,
+          workspace: ws,
+          thing: thingId || null,
+          kind: kind || null,
+          standaloneWidget: Boolean(thingId && kind === "pi.html-widgets.widget"),
+        });
       }
 
       if (op === "list_models") {

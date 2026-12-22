@@ -387,27 +387,48 @@ function M.open_browser_split(anchor_block_id, url, label, opts)
   end
 
   local cmd
+  local bridge = require("rex-pi-roam.lib.bridge")
+  local root = bridge.get_root()
+  local node_bin = bridge.get_node_bin()
+  local bin
   if engine == "ladybird" then
-    local bridge = require("rex-pi-roam.lib.bridge")
-    local root = bridge.get_root()
-    local node_bin = bridge.get_node_bin()
-    local bin = opts.bin or info.bin or LADYBIRD_APP_BIN
+    bin = opts.bin or info.bin or LADYBIRD_APP_BIN
+  elseif engine == "terminal-browser" then
+    bin = opts.bin or info.bin or "terminal-browser"
+  elseif engine == "kb" then
+    bin = opts.bin or info.bin or "kb"
+  else
+    return M.open_external_url(url)
+  end
+
+  if opts.standalone_widget and opts.workspace and opts.thing then
     local profile = tostring(opts.profile or info.profile or "rex")
     local dpr = tostring(opts.dpr or info.dpr or 1)
     cmd = {
       node_bin,
       root .. "/bridge/browser-open.mjs",
+      "--engine", engine,
+      "--bin", bin,
+      "--profile", profile,
+      "--dpr", dpr,
+      "--widget",
+      "--workspace", tostring(opts.workspace),
+      "--thing", tostring(opts.thing),
+    }
+  elseif engine == "ladybird" then
+    local profile = tostring(opts.profile or info.profile or "rex")
+    local dpr = tostring(opts.dpr or info.dpr or 1)
+    cmd = {
+      node_bin,
+      root .. "/bridge/browser-open.mjs",
+      "--engine", "ladybird",
       "--bin", bin,
       "--profile", profile,
       "--dpr", dpr,
       "--url", tostring(url),
     }
-  elseif engine == "terminal-browser" then
-    cmd = { opts.bin or info.bin or "terminal-browser", tostring(url) }
-  elseif engine == "kb" then
-    cmd = { opts.bin or info.bin or "kb", tostring(url) }
   else
-    return M.open_external_url(url)
+    cmd = { bin, tostring(url) }
   end
 
   local split_label = (label and label ~= "") and label or info.label or "Browser"
@@ -423,6 +444,8 @@ end
 
 -- Resolve a Pi Roam workspace or Thing URL via the bridge and open it in either
 -- the embedded browser split or the external browser (`opts.external = true`).
+-- HTML Widgets (`pi.html-widgets.widget`) automatically open in chromeless standalone mode
+-- (zero Pi Roam sidebar/chrome, live hot-reload on new versions, `pi.send` bridge).
 -- Always launches the Rex split on a block coroutine (`block:after(0, ...)`) so yielding
 -- `rex.call` never runs inside the bridge RPC `pcall` callback.
 function M.open_pi_url_in_browser(anchor_block_id, req_args, opts)
@@ -440,8 +463,15 @@ function M.open_pi_url_in_browser(anchor_block_id, req_args, opts)
       on_toast("Opened in external browser", false)
       return
     end
+    local launch_opts = {}
+    for k, v in pairs(opts) do launch_opts[k] = v end
+    if res.standaloneWidget == true and res.workspace and res.thing then
+      launch_opts.standalone_widget = true
+      launch_opts.workspace = res.workspace
+      launch_opts.thing = res.thing
+    end
     schedule_async(opts.block, function()
-      local sres, serr = M.open_browser_split(anchor_block_id, target_url, opts.label, opts)
+      local sres, serr = M.open_browser_split(anchor_block_id, target_url, launch_opts.label, launch_opts)
       if not sres then
         on_toast("Browser launch failed: " .. tostring(serr), true)
       end
