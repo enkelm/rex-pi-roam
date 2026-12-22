@@ -35,19 +35,19 @@ function M.setup(opts)
         session_id = ctx.session_id,
         label = "Pi Roam",
         focus = true,
-        layout = rex.layout.horizontal{
-          ratio = (args and args.ratio) or 0.24,
-          before = rex.layout.block{
+        layout = rex.layout.horizontal(
+          (args and args.ratio) or 0.24,
+          rex.layout.block{
             flavor = "com.enkelm.piroam.rail",
             label = "Pi Roam",
             options = rail_opts,
           },
-          after = rex.layout.block{
+          rex.layout.block{
             flavor = "com.enkelm.piroam.main",
             label = "Chat",
             options = main_opts,
-          },
-        },
+          }
+        ),
       }
       if not res then error(err or "Could not open Pi Roam workspace.", 0) end
       return res
