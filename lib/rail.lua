@@ -4,9 +4,17 @@
 
 local bridge = require("rex-pi-roam.lib.bridge")
 local hub = require("rex-pi-roam.lib.hub")
+local modal = require("rex-pi-roam.lib.modal")
 local ui = require("rex-pi-roam.lib.ui")
 
 local M = {}
+
+local function open_float_or_nav(block, kind, fallback_target)
+  local ok = hub.open_float(block.id, { kind = kind, label = modal.LABELS[kind] }, modal.BOUNDS[kind])
+  if not ok and fallback_target then
+    hub.navigate(block.id, fallback_target)
+  end
+end
 
 local THINGS_MODES = { "none", "content", "all" }
 local THINGS_LABELS = { none = "off", content = "doc", all = "all" }
@@ -118,8 +126,8 @@ local function build_rail_rows(block)
 
   -- Top fixed action rows matching Pi Roam screenshot
   if query == "" then
-    rows[#rows + 1] = { kind = "action_new", label = "+ New", end_text = "", style = ui.styles.plain }
-    rows[#rows + 1] = { kind = "action_search", label = "⌕ Search", end_text = "", style = ui.styles.plain }
+    rows[#rows + 1] = { kind = "action_new", label = "+ New", end_text = "", style = ui.styles.new_action }
+    rows[#rows + 1] = { kind = "action_search", label = "⌕ Search", end_text = "", style = ui.styles.search_action }
   end
 
   -- Pinned section
@@ -129,7 +137,7 @@ local function build_rail_rows(block)
       if matches(p.name) then matching_pins[#matching_pins + 1] = p end
     end
     if #matching_pins > 0 then
-      rows[#rows + 1] = { kind = "header", label = "Pinned", end_text = tostring(#matching_pins), style = ui.styles.dim }
+      rows[#rows + 1] = { kind = "header", label = "★ Pinned", end_text = tostring(#matching_pins), style = ui.styles.pin_star, end_style = ui.styles.dim }
       for _, p in ipairs(matching_pins) do
         local sid = p.row or p.workspace
         if is_row_working(p) then any_working = true end
@@ -172,7 +180,7 @@ local function build_rail_rows(block)
             raw = th,
             label = indent .. "≡ " .. (th.name or "(doc)"),
             end_text = ui.kind_badge(th.kind),
-            end_style = ui.styles.thing,
+            end_style = ui.kind_style(th.kind),
           }
         end
       end
@@ -312,7 +320,7 @@ local function build_rail_rows(block)
             raw = th,
             label = indent .. "  " .. (th.name or "(thing)"),
             end_text = ui.kind_badge(th.kind),
-            end_style = ui.styles.thing,
+            end_style = ui.kind_style(th.kind),
           }
         end
       end
@@ -378,7 +386,11 @@ local function activate_row(block, new_split)
   end
 
   if r.kind == "action_search" then
-    hub.navigate(block.id, { mode = "search", title = "Search" }, { new_split = new_split })
+    if new_split then
+      hub.navigate(block.id, { mode = "search", title = "Search" }, { new_split = true })
+    else
+      open_float_or_nav(block, "search", { mode = "search", title = "Search" })
+    end
     return
   end
 
@@ -575,7 +587,7 @@ function M.register()
               if hit.id == "home" then
                 hub.navigate(block.id, { mode = "home", title = "Home" })
               elseif hit.id == "inbox" then
-                hub.navigate(block.id, { mode = "inbox", title = "Inbox" })
+                open_float_or_nav(block, "inbox", { mode = "inbox", title = "Inbox" })
               elseif hit.id == "things" then
                 local cur = block.state.things_mode or "none"
                 local next_idx = 1
@@ -667,7 +679,7 @@ function M.register()
       elseif ch == "t" then
         prompt_new_thing(block)
       elseif ch == "s" then
-        hub.navigate(block.id, { mode = "search", title = "Search" })
+        open_float_or_nav(block, "search", { mode = "search", title = "Search" })
       elseif ch == "H" then
         if r and r.kind == "thing" then
           local next_h = not (r.raw and r.raw.hidden == true)
@@ -678,7 +690,7 @@ function M.register()
           hub.navigate(block.id, { mode = "home", title = "Home" })
         end
       elseif ch == "I" then
-        hub.navigate(block.id, { mode = "inbox", title = "Inbox" })
+        open_float_or_nav(block, "inbox", { mode = "inbox", title = "Inbox" })
       elseif ch == "S" then
         local ws = ""
         local name = "Global"
@@ -756,7 +768,7 @@ function M.register()
       -- Top rail header matching screenshot: [π ● default]        [Enkelm]
       local top, body = frame:cut_top(2)
       local r1 = top:row(1)
-      r1:print(1, 1, st.bold("π "))
+      r1:print(1, 1, st.pi_brand("π "))
       r1:print(3, 1, dot)
       r1:print(5, 1, st.plain(instance))
       if me_name ~= "" and frame.width >= 20 then
@@ -796,7 +808,7 @@ function M.register()
       else
         local items = {}
         for _, r in ipairs(rows) do
-          local lbl_st = r.active and st.bold or r.style or st.plain
+          local lbl_st = r.active and st.session_active or r.style or st.plain
           local end_st = r.end_style or st.dim
           items[#items + 1] = {
             lbl_st(r.label),
@@ -819,25 +831,35 @@ function M.register()
         toast_area:print(1, 1, ts(msg))
       end
 
-      -- Bottom rail icon bar with recorded clickable hit regions
+      -- Bottom rail icon bar with semantic ANSI colors and recorded clickable hit regions
       ui.hline(foot:row(1), 1, st.divider)
       local fbar = foot:row(2)
       local inbox_n = #(data.inbox or bridge.inbox or {})
-      local things_lbl = THINGS_LABELS[block.state.things_mode or "none"] or "off"
-      fbar:print(1, 1, st.bold("π"))
+      local things_mode = block.state.things_mode or "none"
+      local things_lbl = THINGS_LABELS[things_mode] or "off"
+      fbar:print(1, 1, st.pi_brand("π"))
       fbar:print(3, 1, st.dim("H"))
 
       local hits = {
         { id = "home", x1 = 1, x2 = 4 },
       }
-      local inb_txt = inbox_n > 0 and ("📥" .. tostring(inbox_n) .. "(I)") or "Inb(I)"
+      local inb_txt = inbox_n > 0 and ("▲" .. tostring(inbox_n) .. "(I)") or "Inb(I)"
+      local inb_st = inbox_n > 0 and st.warn_bold or st.dim
       local th_txt = "≡" .. things_lbl .. "(L)"
+      local th_st = things_mode ~= "none" and st.cyan or st.dim
       local set_txt = "⚙(S)"
       local right_str = inb_txt .. " " .. th_txt .. " " .. set_txt
-      fbar:print_right(1, st.dim(right_str))
-
       local total_w = rex.text.width(right_str)
       local rx = math.max(5, fbar.width - total_w + 1)
+
+      ui.print_spans(fbar, rx, 1, {
+        { text = inb_txt, style = inb_st },
+        { text = " ", style = st.plain },
+        { text = th_txt, style = th_st },
+        { text = " ", style = st.plain },
+        { text = set_txt, style = st.dim },
+      })
+
       local inb_w = rex.text.width(inb_txt)
       local th_w = rex.text.width(th_txt)
       local set_w = rex.text.width(set_txt)

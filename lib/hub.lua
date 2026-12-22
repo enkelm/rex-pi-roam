@@ -1,16 +1,22 @@
--- Shared in-VM workspace coordinator linking Pi Roam Rail blocks to Main Workspace blocks.
--- Because all Lua blocks in this plugin run in one Lua VM, navigating in the Rail updates
--- the Main pane instantaneously without spawning duplicate splits (just like Pi Roam's shell).
+-- Shared in-VM workspace coordinator linking Pi Roam Rail blocks, Main Workspace blocks,
+-- and native Rex floating modal layers (`com.enkelm.piroam.modal`).
+-- Because all Lua blocks in this plugin share one Lua VM, navigating in the Rail or acting
+-- inside a native floating modal updates the Main pane instantaneously with zero extra RPC hops.
 
 local ui = require("rex-pi-roam.lib.ui")
 
 local M = {}
 
-local main_blocks = {}  -- block_id -> { block, navigate_fn }
+local main_blocks = {}  -- block_id -> { block, navigate, actions }
 local rail_blocks = {}  -- block_id -> block
 local active_main_id = nil
 
--- Cached global rail data (shared with Start / Home / Settings / Search faces!)
+-- Active native floating modal state
+local active_float = nil   -- { session_id, window_id, layer_id, block_id, source_block_id, kind }
+local modal_blocks = {}    -- block_id -> block
+local pending_spec = nil   -- transient spec passed synchronously to modal create()
+
+-- Cached global rail data (shared with Start / Home / Settings / Search / Modals)
 M.rail_data = nil
 M.active_target = { mode = "start" }
 
@@ -22,8 +28,12 @@ function M.unregister_rail(block_id)
   rail_blocks[block_id] = nil
 end
 
-function M.register_main(block, navigate_fn)
-  main_blocks[block.id] = { block = block, navigate = navigate_fn }
+function M.register_main(block, navigate_fn, actions)
+  main_blocks[block.id] = {
+    block = block,
+    navigate = navigate_fn,
+    actions = actions or {},
+  }
   active_main_id = block.id
 end
 
@@ -34,6 +44,43 @@ function M.unregister_main(block_id)
   end
 end
 
+function M.get_main(block_id)
+  if block_id and main_blocks[block_id] then
+    return main_blocks[block_id]
+  end
+  if active_main_id and main_blocks[active_main_id] then
+    return main_blocks[active_main_id]
+  end
+  return nil
+end
+
+function M.register_modal(block)
+  modal_blocks[block.id] = block
+end
+
+function M.unregister_modal(block_id)
+  modal_blocks[block_id] = nil
+  if active_float and active_float.block_id == block_id then
+    active_float = nil
+  end
+end
+
+function M.take_pending_spec()
+  local s = pending_spec
+  pending_spec = nil
+  return s
+end
+
+function M.redraw_float()
+  for _, mb in pairs(modal_blocks) do
+    pcall(function() mb:redraw() end)
+  end
+end
+
+function M.notify_session_update()
+  M.redraw_float()
+end
+
 function M.set_rail_data(data)
   M.rail_data = data
   for _, entry in pairs(main_blocks) do
@@ -41,12 +88,118 @@ function M.set_rail_data(data)
       pcall(function() entry.block:redraw() end)
     end
   end
+  M.redraw_float()
 end
 
 function M.redraw_rails()
   for _, b in pairs(rail_blocks) do
     pcall(function() b:redraw() end)
   end
+end
+
+-- Schedule a callback on a live non-modal block's event loop (or invoke immediately if none).
+function M.defer_on_workspace(fn)
+  local entry = M.get_main()
+  if entry and entry.block then
+    entry.block:after(0, fn)
+    return
+  end
+  local _, rblk = next(rail_blocks)
+  if rblk then
+    rblk:after(0, fn)
+    return
+  end
+  fn()
+end
+
+-- Close any currently open Pi Roam native floating modal layer.
+-- Calling `block:close()` on the floating layer's sole block immediately closes the layer
+-- and restores focus to the block that had focus before.
+function M.close_float(modal_block_id)
+  local fl = active_float
+  local mb = (modal_block_id and modal_blocks[modal_block_id])
+    or (fl and fl.block_id and modal_blocks[fl.block_id])
+    or nil
+
+  if fl and (not modal_block_id or fl.block_id == modal_block_id) then
+    active_float = nil
+  end
+
+  if mb then
+    pcall(function() mb:close() end)
+    return
+  end
+
+  if fl and fl.session_id and fl.layer_id then
+    pcall(rex.call, "session.close_layer", {
+      session_id = fl.session_id,
+      layer_id = fl.layer_id,
+    })
+  end
+end
+
+-- Open a native Rex floating modal layer (`com.enkelm.piroam.modal`) over the anchor block's window.
+-- Closes any previously open Pi Roam floating layer first.
+function M.open_float(anchor_block_id, modal_spec, bounds)
+  modal_spec = modal_spec or {}
+  bounds = bounds or { 0.20, 0.14, 0.60, 0.68 }
+
+  -- Close any existing Pi Roam floating layer before creating the new one
+  if active_float then
+    M.close_float()
+  end
+
+  local target, rerr = ui.resolve_block(anchor_block_id)
+  if not target or not target.session_id then
+    return false, rerr or "Could not resolve session for floating window"
+  end
+
+  local bounds_obj
+  if bounds.x ~= nil then
+    bounds_obj = { x = bounds.x, y = bounds.y, w = bounds.w, h = bounds.h }
+  else
+    bounds_obj = { x = bounds[1], y = bounds[2], w = bounds[3], h = bounds[4] }
+  end
+
+  pending_spec = {
+    kind = modal_spec.kind,
+    label = modal_spec.label,
+    source_block_id = anchor_block_id,
+    extra = modal_spec.extra,
+  }
+
+  local params = {
+    session_id = target.session_id,
+    bounds = bounds_obj,
+    focus = true,
+    layout = rex.layout.block{
+      flavor = "com.enkelm.piroam.modal",
+      label = modal_spec.label or "Pi Roam",
+      options = {
+        kind = modal_spec.kind or "search",
+        source_block_id = anchor_block_id,
+      },
+    },
+  }
+  if target.window_id and target.window_id ~= "" then
+    params.window_id = target.window_id
+  end
+
+  local res, err = rex.session.new_layer(params)
+  if not res or not res.layer_id then
+    pending_spec = nil
+    return false, err or "Failed to create floating layer"
+  end
+
+  active_float = {
+    session_id = target.session_id,
+    window_id = target.window_id,
+    layer_id = res.layer_id,
+    block_id = res.block_ids and res.block_ids[1] or nil,
+    source_block_id = anchor_block_id,
+    kind = modal_spec.kind,
+  }
+  return true, res
 end
 
 -- Navigate the linked Main pane to `target` (e.g. { mode = "chat", session = ..., title = ... }),

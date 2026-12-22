@@ -409,11 +409,13 @@ function M.register()
       local title = row.name or block.state.title or "Thing"
       local badge = ui.kind_badge(kind)
 
-      local body = ui.header(
-        frame,
-        st.title("π " .. title),
-        st.thing(badge .. " · " .. ui.short_kind(kind))
-      )
+      local top, body = frame:cut_top(2)
+      ui.print_spans(top:row(1), 2, 1, {
+        { text = "π ", style = st.pi_brand },
+        { text = title, style = st.title },
+      })
+      top:row(1):print_right(1, ui.kind_style(kind)(badge .. " · " .. ui.short_kind(kind) .. " "))
+      ui.hline(top:row(2), 1, st.divider)
 
       local mid, hints_area = body:cut_bottom(1)
       local toast_area

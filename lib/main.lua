@@ -1,34 +1,35 @@
 -- 1:1 Pi Roam Main Workspace custom Lua block (com.enkelm.piroam.main)
--- Hosts Chat (Pi Roam-faithful live-streaming transcript, right-aligned user bubbles,
--- optimistic send, auto-scroll, spinner/elapsed timer, slash commands, searchable model picker,
--- figures & subagent modals), Start Screen, Home, Settings, Inbox, Search, and Thing Editor.
--- Integrates natively with Rex Terminals (com.superlogical.terminal.shell) and Rex File Browser (com.superlogical.fs.browser).
--- Strictly preserves 100% native Rex terminal theming (semantic ANSI styles only, zero hardcoded RGB).
+-- Hosts Chat (rich ANSI-styled Markdown transcript, right-aligned user bubbles,
+-- optimistic send, auto-scroll, spinner/elapsed timer, interactive /commands popup list,
+-- native Rex floating windows for Model Picker, + Add Pane, Global Search, Figures, Subagents, Inbox),
+-- Start Screen, Home, Settings, Inbox, Search, and Thing Editor.
+-- Strictly adheres to native Rex terminal theming (16 ANSI colors + attributes, zero hardcoded RGB).
 
 local bridge = require("rex-pi-roam.lib.bridge")
 local hub = require("rex-pi-roam.lib.hub")
+local modal = require("rex-pi-roam.lib.modal")
+local transcript = require("rex-pi-roam.lib.transcript")
 local ui = require("rex-pi-roam.lib.ui")
 
 local M = {}
 
-local THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh", "max" }
 local CODING_TOOLS = { "read", "write", "edit", "bash" }
 local DETAIL_NAMES = { "Answers", "Standard", "Thinking", "Every step" }
 
 local SLASH_COMMANDS = {
-  { cmd = "/compact",  usage = "/compact [note]", desc = "Compact context" },
-  { cmd = "/model",    usage = "/model",          desc = "Choose model" },
-  { cmd = "/terminal", usage = "/terminal",       desc = "Pi Roam terminal" },
-  { cmd = "/term",     usage = "/term",           desc = "Pi Roam terminal" },
-  { cmd = "/shell",    usage = "/shell",          desc = "Local shell" },
-  { cmd = "/files",    usage = "/files",          desc = "Rex File Browser" },
-  { cmd = "/changes",  usage = "/changes",        desc = "Git changes" },
-  { cmd = "/info",     usage = "/info",           desc = "Session info" },
-  { cmd = "/new",      usage = "/new",            desc = "New session" },
-  { cmd = "/home",     usage = "/home",           desc = "Home" },
-  { cmd = "/settings", usage = "/settings",       desc = "Settings" },
-  { cmd = "/inbox",    usage = "/inbox",          desc = "Inbox" },
-  { cmd = "/search",   usage = "/search",         desc = "Search" },
+  { cmd = "/compact",  args = "[note]", desc = "Compact context",         takes_args = true },
+  { cmd = "/model",    args = "",       desc = "Choose model & thinking" },
+  { cmd = "/terminal", args = "",       desc = "Pi Roam PTY terminal",    aliases = { "/term" } },
+  { cmd = "/shell",    args = "",       desc = "Local shell in folder" },
+  { cmd = "/files",    args = "",       desc = "Rex File Browser" },
+  { cmd = "/changes",  args = "",       desc = "Git changes & diffs" },
+  { cmd = "/info",     args = "",       desc = "Session overview & usage" },
+  { cmd = "/new",      args = "",       desc = "Start a new session" },
+  { cmd = "/home",     args = "",       desc = "Pi Roam Home" },
+  { cmd = "/settings", args = "",       desc = "Workspace settings" },
+  { cmd = "/inbox",    args = "",       desc = "Open Inbox" },
+  { cmd = "/search",   args = "",       desc = "Global search" },
+  { cmd = "/clear",    args = "",       desc = "Clear composer input" },
 }
 
 local function set_toast(block, msg, is_err)
@@ -52,55 +53,51 @@ local function is_switch_kind(kind)
     or kind == "pi.tools.coding"
 end
 
-local function flatten_models(provider_models)
-  local list = {}
-  for _, p in ipairs(provider_models or {}) do
-    for _, m in ipairs(p.models or {}) do
-      list[#list + 1] = {
-        provider = p.provider,
-        provider_name = p.name or p.providerName or p.provider,
-        model = m.model,
-        name = m.name or m.model,
-        reasoning = m.reasoning == true,
-        contextWindow = m.contextWindow or 0,
-      }
-    end
-  end
-  return list
-end
-
-local function filter_models(all_models, query)
-  local q = (query or ""):lower():match("^%s*(.-)%s*$")
-  if q == "" then return all_models or {} end
-  local tokens = {}
-  for tok in q:gmatch("%S+") do tokens[#tokens + 1] = tok end
-  local out = {}
-  for _, m in ipairs(all_models or {}) do
-    local hay = (tostring(m.name or "") .. " " .. tostring(m.model or "") .. " " .. tostring(m.provider_name or "") .. " " .. tostring(m.provider or "")):lower()
-    local ok = true
-    for _, tok in ipairs(tokens) do
-      if not hay:find(tok, 1, true) then
-        ok = false
-        break
-      end
-    end
-    if ok then out[#out + 1] = m end
-  end
-  return out
-end
-
-local function match_slash_commands(text)
+-- Match slash commands by prefix first, then substring in command name or description.
+local function match_slash_commands(text, dismissed)
+  if dismissed then return nil end
   if type(text) ~= "string" or text:sub(1, 1) ~= "/" or text:find("\n", 1, true) then
     return nil
   end
-  local prefix = (text:match("^(/%S*)") or "/"):lower()
-  local matches = {}
+  local first_tok, has_space = text:match("^(/%S*)(%s*)")
+  local tok = (first_tok or "/"):lower()
+  local needle = tok:sub(2)
+
+  local prefix_hits = {}
+  local sub_hits = {}
+  local seen = {}
+
   for _, c in ipairs(SLASH_COMMANDS) do
-    if c.cmd:sub(1, #prefix) == prefix then
-      matches[#matches + 1] = c
+    local matched_prefix = (c.cmd:sub(1, #tok) == tok)
+    if not matched_prefix and c.aliases then
+      for _, a in ipairs(c.aliases) do
+        if a:sub(1, #tok) == tok or tok:sub(1, #a) == a then
+          matched_prefix = true
+          break
+        end
+      end
+    end
+    if matched_prefix then
+      prefix_hits[#prefix_hits + 1] = c
+      seen[c.cmd] = true
     end
   end
-  return matches
+
+  if needle ~= "" and (not has_space or has_space == "") then
+    for _, c in ipairs(SLASH_COMMANDS) do
+      if not seen[c.cmd] then
+        local hay = (c.cmd:sub(2) .. " " .. c.desc):lower()
+        if hay:find(needle, 1, true) then
+          sub_hits[#sub_hits + 1] = c
+        end
+      end
+    end
+  end
+
+  local out = {}
+  for _, c in ipairs(prefix_hits) do out[#out + 1] = c end
+  for _, c in ipairs(sub_hits) do out[#out + 1] = c end
+  return out
 end
 
 local function stop_spinner_timer(block)
@@ -163,351 +160,21 @@ local function reconcile_optimistic(block, data)
   end
 end
 
-local function push_lines(dst, src)
-  for _, l in ipairs(src) do dst[#dst + 1] = l end
-end
-
-local function format_tool_summary(tool_names, total_ms)
-  local count = #tool_names
-  if count == 0 then return nil end
-  local shown = {}
-  local seen = {}
-  local unique_count = 0
-  for _, n in ipairs(tool_names) do
-    if not seen[n] then
-      seen[n] = true
-      unique_count = unique_count + 1
-      if #shown < 4 then shown[#shown + 1] = n end
-    end
-  end
-  local suffix = (unique_count > 4) and ", …" or ""
-  local names_str = table.concat(shown, ", ") .. suffix
-  local dur = ui.format_duration(total_ms)
-  local base = string.format("▸ Ran %d tool%s (%s)", count, count == 1 and "" or "s", names_str)
-  if dur ~= "" then base = base .. " · " .. dur end
-  return base
-end
-
-local function format_chat_transcript(block, data, detail_level, col_width)
-  if not data and not block.cache.optimistic then return "" end
-  data = data or {}
-  local entries = combined_entries(block, data)
-  local live = data.live or {}
-  local lines = {}
-  local w = math.max(36, math.min(90, (col_width or 76) - 1))
-  detail_level = detail_level or 2
-
-  -- Top edge row
-  local edge
-  if block.cache.loading_earlier then
-    edge = "Loading earlier messages…"
-  elseif has_earlier_entries(block, data) then
-    edge = "↑ Earlier messages (press E to load)"
-  else
-    edge = "Start of conversation"
-  end
-  local epad = math.max(0, math.floor((w - rex.text.width(edge)) / 2))
-  lines[#lines + 1] = string.rep(" ", epad) .. edge
-  lines[#lines + 1] = ""
-
-  local i = 1
-  while i <= #entries do
-    local e = entries[i]
-    if e.role == "user" then
-      local ts = ui.format_clock(e.timestamp)
-      local hdr = ts ~= "" and ("You · " .. ts) or "You"
-      push_lines(lines, ui.render_bubble(hdr, e.text or "", e.mentions, w, true))
-      lines[#lines + 1] = ""
-      i = i + 1
-    elseif e.role == "chat" or e.role == "subagent" then
-      local tag = (e.role == "chat")
-        and ("Chat · " .. (e.authorName or ""))
-        or ("Subagent · " .. (e.authorName or ""))
-      local ts = ui.format_clock(e.timestamp)
-      local hdr = ts ~= "" and (tag .. " · " .. ts) or tag
-      push_lines(lines, ui.render_bubble(hdr, e.text or "", e.mentions, w, false))
-      lines[#lines + 1] = ""
-      i = i + 1
-    elseif e.role == "marker" then
-      local lbl = "── " .. (e.label or "Marker") .. " ──"
-      local mpad = math.max(0, math.floor((w - rex.text.width(lbl)) / 2))
-      lines[#lines + 1] = string.rep(" ", mpad) .. lbl
-      lines[#lines + 1] = ""
-      i = i + 1
-    elseif (detail_level == 2 or detail_level == 3)
-      and ((e.role == "assistant" and e.toolCalls and #e.toolCalls > 0 and (not e.text or e.text == "") and (not e.errorMessage or e.errorMessage == "") and (detail_level < 3 or not e.thinking or e.thinking == ""))
-        or e.role == "tool")
-    then
-      -- Group consecutive tool-call assistant steps and tool results into one compact ticker
-      local tool_names = {}
-      local total_ms = 0
-      local tool_errors = {}
-      while i <= #entries do
-        local cur = entries[i]
-        if cur.role == "assistant"
-          and cur.toolCalls and #cur.toolCalls > 0
-          and (not cur.text or cur.text == "")
-          and (not cur.errorMessage or cur.errorMessage == "")
-          and (detail_level < 3 or not cur.thinking or cur.thinking == "")
-        then
-          for _, tc in ipairs(cur.toolCalls) do
-            tool_names[#tool_names + 1] = tc.name or "tool"
-          end
-          i = i + 1
-        elseif cur.role == "tool" then
-          if #tool_names == 0 then
-            tool_names[#tool_names + 1] = cur.toolName or "tool"
-          end
-          total_ms = total_ms + (tonumber(cur.durationMs) or 0)
-          if cur.isError then
-            local msg = (cur.text or ""):gsub("%s+", " "):sub(1, math.max(20, w - 16))
-            tool_errors[#tool_errors + 1] = "  ✕ " .. (cur.toolName or "tool") .. ": " .. msg
-          end
-          i = i + 1
-        else
-          break
-        end
-      end
-      local ticker = format_tool_summary(tool_names, total_ms)
-      if ticker then
-        for _, wl in ipairs(ui.wrap_lines(ticker, w - 2)) do
-          lines[#lines + 1] = "  " .. wl
-        end
-      end
-      for _, err_l in ipairs(tool_errors) do
-        lines[#lines + 1] = err_l
-      end
-      lines[#lines + 1] = ""
-    elseif e.role == "assistant" then
-      if detail_level >= 3 and e.thinking and e.thinking ~= "" then
-        lines[#lines + 1] = "  ┄ Thought ┄"
-        for _, wl in ipairs(ui.wrap_lines(e.thinking, w - 4)) do
-          lines[#lines + 1] = "  " .. wl
-        end
-        lines[#lines + 1] = ""
-      end
-      if e.toolCalls and #e.toolCalls > 0 and detail_level >= 2 then
-        if detail_level >= 4 then
-          for _, tc in ipairs(e.toolCalls) do
-            lines[#lines + 1] = "  ▸ " .. tostring(tc.name or "tool")
-            if tc.arguments then
-              local encoded = tostring(rex.json.encode(tc.arguments) or "")
-              for _, wl in ipairs(ui.wrap_lines(encoded:sub(1, 400), w - 6)) do
-                lines[#lines + 1] = "    " .. wl
-              end
-            end
-          end
-          lines[#lines + 1] = ""
-        else
-          -- Collect any immediately following tool results into the ticker
-          local tool_names = {}
-          local total_ms = 0
-          local tool_errors = {}
-          for _, tc in ipairs(e.toolCalls) do
-            tool_names[#tool_names + 1] = tc.name or "tool"
-          end
-          local j = i + 1
-          while j <= #entries and entries[j].role == "tool" do
-            local tr = entries[j]
-            total_ms = total_ms + (tonumber(tr.durationMs) or 0)
-            if tr.isError then
-              local msg = (tr.text or ""):gsub("%s+", " "):sub(1, math.max(20, w - 16))
-              tool_errors[#tool_errors + 1] = "  ✕ " .. (tr.toolName or "tool") .. ": " .. msg
-            end
-            j = j + 1
-          end
-          local ticker = format_tool_summary(tool_names, total_ms)
-          if ticker then
-            for _, wl in ipairs(ui.wrap_lines(ticker, w - 2)) do
-              lines[#lines + 1] = "  " .. wl
-            end
-          end
-          for _, err_l in ipairs(tool_errors) do
-            lines[#lines + 1] = err_l
-          end
-          if e.text and e.text ~= "" then
-            lines[#lines + 1] = ""
-          end
-          if not (e.text and e.text ~= "") and not (e.errorMessage and e.errorMessage ~= "") then
-            lines[#lines + 1] = ""
-          else
-            if e.text and e.text ~= "" then
-              push_lines(lines, ui.render_markdown(e.text, w))
-              local ts = ui.format_clock(e.timestamp)
-              local foot_parts = {}
-              if ts ~= "" then foot_parts[#foot_parts + 1] = ts end
-              if detail_level >= 3 and e.durationMs and e.durationMs > 0 then
-                foot_parts[#foot_parts + 1] = ui.format_duration(e.durationMs)
-              end
-              if #foot_parts > 0 then
-                lines[#lines + 1] = "  " .. table.concat(foot_parts, " · ")
-              end
-              lines[#lines + 1] = ""
-            end
-            if e.errorMessage and e.errorMessage ~= "" then
-              for _, wl in ipairs(ui.wrap_lines("⚠ Error: " .. e.errorMessage, w)) do
-                lines[#lines + 1] = wl
-              end
-              lines[#lines + 1] = ""
-            end
-          end
-          i = j
-          local consumed = true
-          if consumed then
-            -- Handled above; do not fall through
-          end
-        end
-      end
-
-      if not (e.toolCalls and #e.toolCalls > 0 and detail_level >= 2 and detail_level < 4) then
-        if e.text and e.text ~= "" then
-          push_lines(lines, ui.render_markdown(e.text, w))
-          local ts = ui.format_clock(e.timestamp)
-          local foot_parts = {}
-          if ts ~= "" then foot_parts[#foot_parts + 1] = ts end
-          if detail_level >= 3 and e.durationMs and e.durationMs > 0 then
-            foot_parts[#foot_parts + 1] = ui.format_duration(e.durationMs)
-          end
-          if detail_level >= 4 and e.model and e.model ~= "" then
-            foot_parts[#foot_parts + 1] = e.model
-          end
-          if #foot_parts > 0 then
-            lines[#lines + 1] = "  " .. table.concat(foot_parts, " · ")
-          end
-          lines[#lines + 1] = ""
-        end
-        if e.errorMessage and e.errorMessage ~= "" then
-          for _, wl in ipairs(ui.wrap_lines("⚠ Error: " .. e.errorMessage, w)) do
-            lines[#lines + 1] = wl
-          end
-          lines[#lines + 1] = ""
-        end
-        i = i + 1
-      end
-    elseif e.role == "tool" then
-      if detail_level >= 4 then
-        local icon = e.isError and "✕" or "✓"
-        local dur = ui.format_duration(e.durationMs)
-        lines[#lines + 1] = "  " .. icon .. " " .. (e.toolName or "tool") .. (dur ~= "" and (" (" .. dur .. ")") or "")
-        if e.text and e.text ~= "" then
-          local wrapped = ui.wrap_lines(e.text, w - 6)
-          local cap = math.min(#wrapped, 12)
-          for k = 1, cap do
-            lines[#lines + 1] = "    " .. wrapped[k]
-          end
-          if #wrapped > cap then
-            lines[#lines + 1] = "    … (" .. tostring(#wrapped - cap) .. " more lines)"
-          end
-        end
-        lines[#lines + 1] = ""
-      elseif detail_level >= 2 and e.isError then
-        local msg = (e.text or ""):gsub("%s+", " "):sub(1, math.max(20, w - 16))
-        lines[#lines + 1] = "  ✕ " .. (e.toolName or "tool") .. " failed: " .. msg
-        lines[#lines + 1] = ""
-      end
-      i = i + 1
-    else
-      i = i + 1
-    end
-  end
-
-  -- Optimistic just-sent user message (instant feedback before Chord roundtrip)
-  if block.cache.optimistic then
-    push_lines(lines, ui.render_bubble("You · Sending…", block.cache.optimistic.text or "", nil, w, true))
-    lines[#lines + 1] = ""
-  end
-
-  -- Live streaming state with Braille spinner + elapsed timer
-  local is_busy = live.busy == true
-  local has_activity = is_busy or live.compacting == true or block.cache.optimistic ~= nil
-  if has_activity then
-    local frames = ui.SPINNER_FRAMES
-    local spin = frames[((block.cache.spinner_idx or 1) - 1) % #frames + 1]
-    local start_sec = block.cache.busy_started_at or os.time()
-    if live.startedAt and type(live.startedAt) == "number" and live.startedAt > 0 then
-      start_sec = math.floor(live.startedAt / 1000)
-    end
-    local elapsed = math.max(0, os.time() - start_sec)
-    local elapsed_str = elapsed > 0 and (" " .. ui.format_elapsed(elapsed)) or ""
-
-    local status_label
-    if live.compacting then
-      status_label = "Compacting context…"
-    elseif live.activeTools and #live.activeTools > 0 then
-      local tnames = {}
-      for _, t in ipairs(live.activeTools) do
-        tnames[#tnames + 1] = t.name or "tool"
-      end
-      status_label = "Running " .. table.concat(tnames, ", ") .. "…"
-    elseif live.work and live.work.step then
-      local sk = live.work.step.kind
-      if sk == "tools" and live.work.step.names and #live.work.step.names > 0 then
-        status_label = "Running " .. table.concat(live.work.step.names, ", ") .. "…"
-      elseif sk == "thinking" then
-        status_label = "Thinking…"
-      elseif sk == "compacting" then
-        status_label = "Compacting context…"
-      else
-        status_label = "Working…"
-      end
-    elseif live.streamingThinking and live.streamingThinking ~= "" and (not live.streamingText or live.streamingText == "") then
-      status_label = "Thinking…"
-    elseif not is_busy and block.cache.optimistic then
-      status_label = "Sending…"
-    else
-      status_label = "Working…"
-    end
-
-    if live.streamingThinking and live.streamingThinking ~= "" and detail_level >= 2 then
-      local tlines = ui.wrap_lines(live.streamingThinking, w - 4)
-      local start_i = detail_level >= 3 and 1 or math.max(1, #tlines - 4)
-      lines[#lines + 1] = "  ┄ Thinking ┄"
-      for j = start_i, #tlines do
-        lines[#lines + 1] = "  " .. tlines[j]
-      end
-      lines[#lines + 1] = ""
-    end
-
-    if live.streamingText and live.streamingText ~= "" then
-      push_lines(lines, ui.render_markdown(live.streamingText, w))
-      lines[#lines + 1] = ""
-    end
-
-    lines[#lines + 1] = spin .. " " .. status_label .. elapsed_str
-    lines[#lines + 1] = ""
-  end
-
-  if live.runFailure then
-    local fmsg = "⚠ Run ended: " .. tostring(live.runFailure.reason or "failed")
-      .. (live.runFailure.detail and (" — " .. tostring(live.runFailure.detail)) or "")
-    push_lines(lines, ui.wrap_lines(fmsg, w))
-    lines[#lines + 1] = ""
-  end
-
-  if live.queued and #live.queued > 0 then
-    for idx, q in ipairs(live.queued) do
-      local qhdr = "Queued (" .. tostring(q.mode) .. ")"
-      if idx == #live.queued then qhdr = qhdr .. " · W to withdraw" end
-      push_lines(lines, ui.render_bubble(qhdr, tostring(q.text or ""), nil, w, true))
-      lines[#lines + 1] = ""
-    end
-  end
-
-  return table.concat(lines, "\n")
-end
-
 local function refresh_transcript(block, force_bottom)
   if block.state.mode ~= "chat" then return end
-  block.cache.tv.text = format_chat_transcript(
-    block,
-    block.cache.session_data,
-    block.state.detail_level or 2,
-    block.cache.last_width
-  )
-  if force_bottom or block.cache.follow_tail ~= false then
-    block.cache.need_scroll_bottom = true
-    pcall(function() block.cache.tv:scroll(999999) end)
-  end
+  local data = block.cache.session_data
+  local lines = transcript.build_chat_lines({
+    data = data,
+    entries = combined_entries(block, data),
+    optimistic = block.cache.optimistic,
+    detail_level = block.state.detail_level or 2,
+    col_width = block.cache.last_width or 76,
+    loading_earlier = block.cache.loading_earlier == true,
+    has_earlier = has_earlier_entries(block, data),
+    spinner_idx = block.cache.spinner_idx or 1,
+    busy_started_at = block.cache.busy_started_at,
+  })
+  block.cache.transcript:set_lines(lines, force_bottom == true)
 end
 
 local function sync_spinner_timer(block)
@@ -603,7 +270,23 @@ local function clear_active_sub(block)
   end
 end
 
-local function navigate_to(block, target)
+local navigate_to
+
+local function open_native_modal(block, kind, fallback_target)
+  local ok, err = hub.open_float(block.id, {
+    kind = kind,
+    label = modal.LABELS[kind] or "Pi Roam",
+  }, modal.BOUNDS[kind])
+  if not ok then
+    if fallback_target then
+      navigate_to(block, fallback_target)
+    else
+      set_toast(block, "Could not open floating window: " .. tostring(err), true)
+    end
+  end
+end
+
+navigate_to = function(block, target)
   target = target or { mode = "start" }
   clear_active_sub(block)
   block.state.mode = target.mode or "start"
@@ -615,9 +298,6 @@ local function navigate_to(block, target)
   block.state.request = target.request or ""
   block.state.title = target.title or ""
 
-  block.cache.modal = nil
-  block.cache.modal_sel = 1
-  block.cache.modal_list = nil
   block.cache.main_list = nil
   block.cache.list_sel = 1
   block.cache.session_data = nil
@@ -631,8 +311,9 @@ local function navigate_to(block, target)
   block.cache.earlier_more = nil
   block.cache.loading_earlier = false
   block.cache.busy_started_at = nil
-  block.cache.follow_tail = true
-  block.cache.need_scroll_bottom = true
+  block.cache.slash_sel = 1
+  block.cache.slash_dismissed = false
+  block.cache.transcript = transcript.new({ follow_tail = true })
 
   if block.state.mode == "chat" and block.state.session ~= "" then
     block.cache.composing = true
@@ -649,6 +330,7 @@ local function navigate_to(block, target)
       block:set_title("Chat · " .. nm)
       sync_spinner_timer(block)
       refresh_transcript(block, false)
+      hub.notify_session_update()
       block:redraw()
     end)
   elseif block.state.mode == "start" then
@@ -694,43 +376,11 @@ local function navigate_to(block, target)
   block:redraw()
 end
 
-local function build_add_pane_items(block)
-  local data = block.cache.session_data or {}
-  local items = {
-    { id = "files", label = "1  Files", desc = "Native Rex File Browser at session folder" },
-    { id = "pi_term", label = "2  Terminal (Pi Roam PTY)", desc = "Real Rex terminal attached to Pi Roam session" },
-    { id = "local_shell", label = "3  Local Shell", desc = "Real Rex shell in session working folder" },
-    { id = "changes", label = "4  Changes (Git)", desc = "VCS diffs & review comments" },
-    { id = "info", label = "5  Session Info", desc = "Overview, trace, usage & Durable docs" },
-    { id = "new_doc", label = "6  New Markdown Document", desc = "Create a document Thing in this session" },
-  }
-  for _, t in ipairs(data.terminals or {}) do
-    items[#items + 1] = {
-      id = "attach_term",
-      terminal = t.terminal,
-      label = "   Attach Terminal #" .. tostring(t.number or "?") .. (t.name ~= "" and (" · " .. t.name) or ""),
-      desc = t.location and ui.short_path(t.location.folder) or "",
-    }
-  end
-  for _, th in ipairs(data.things or {}) do
-    if ui.is_content_kind(th.kind) and not th.hidden then
-      items[#items + 1] = {
-        id = "open_thing",
-        thing = th,
-        label = "   Thing: " .. (th.name or "(doc)"),
-        desc = ui.short_kind(th.kind),
-      }
-    end
-  end
-  return items
-end
-
 local function execute_add_pane(block, item)
   if not item then return end
   local data = block.cache.session_data or {}
   local loc = data.location or {}
   local folder = loc.folder or os.getenv("HOME") or "/"
-  block.cache.modal = nil
 
   if item.id == "files" then
     local _, err = ui.open_rex_files(block.id, folder)
@@ -804,97 +454,25 @@ local function execute_add_pane(block, item)
   block:redraw()
 end
 
-local function build_subagent_items(block)
-  local data = block.cache.session_data or {}
-  local items = {}
-  local seen = {}
-  local function add_conv(c, is_sub)
-    local key = tostring(c.conversation or c.key or "")
-    if key == "" or seen[key] then return end
-    seen[key] = true
-    local rk = (type(c.run) == "table" and c.run.kind) or c.status or "idle"
-    local status_str = (rk == "busy" or rk == "running") and "running"
-      or (rk == "failed" and "failed")
-      or ((rk == "idle" or rk == "stopped") and (is_sub and "done" or "idle"))
-      or tostring(rk)
-    local model_str = (type(c.model) == "table" and c.model.model) or ""
-    items[#items + 1] = {
-      conversation = key,
-      name = c.name or (key == "1" and "Main" or ("Subagent #" .. key)),
-      status = status_str,
-      model = model_str,
-      current = tostring(block.state.conversation or "1") == key,
-      is_sub = is_sub,
-    }
-  end
-  for _, c in ipairs(data.conversations or {}) do
-    add_conv(c, tostring(c.conversation or "1") ~= "1")
-  end
-  for _, s in ipairs(data.subagents or {}) do
-    add_conv(s, true)
-  end
-  return items
-end
-
-local function open_model_picker(block)
-  local provider_models = (block.cache.session_data and block.cache.session_data.models)
-    or (hub.rail_data and hub.rail_data.models)
-    or {}
-  local flat = flatten_models(provider_models)
-  block.cache.model_search_field.text = ""
-  if #flat == 0 then
-    set_toast(block, "Loading models…")
-    local ws = block.state.session ~= "" and block.state.session
-      or (hub.rail_data and hub.rail_data.workspaces and hub.rail_data.workspaces[""] and hub.rail_data.workspaces[""].info and hub.rail_data.workspaces[""].info.workspace)
-      or ""
-    bridge.request("list_models", { workspace = ws, agents = block.state.session ~= "" and "own" or "new" }, function(ok, res)
-      if ok and res and res.models then
-        block.cache.modal_models = flatten_models(res.models)
-        block.cache.modal = "model"
-        block.cache.modal_sel = 1
-        block.cache.modal_thinking = (block.cache.session_data and block.cache.session_data.model and block.cache.session_data.model.thinking) or "medium"
-        block:redraw()
-      else
-        set_toast(block, "No models available — add a model provider in Settings", true)
-      end
-    end)
-    return
-  end
-  block.cache.modal_models = flat
-  block.cache.modal = "model"
-  block.cache.modal_sel = 1
-  local cur_m = block.cache.session_data and block.cache.session_data.model
-  block.cache.modal_thinking = (cur_m and cur_m.thinking) or block.cache.start_thinking or "medium"
-  if cur_m then
-    for i, m in ipairs(flat) do
-      if m.provider == cur_m.provider and m.model == cur_m.model then
-        block.cache.modal_sel = i
-        break
-      end
-    end
-  end
-  block:redraw()
-end
-
-local function apply_model_choice(block, m)
-  if not m then return end
-  local choice = {
-    provider = m.provider,
-    model = m.model,
-    thinking = m.reasoning and (block.cache.modal_thinking or "medium") or "off",
+local function apply_model_choice(block, choice)
+  if not choice then return end
+  local payload = {
+    provider = choice.provider,
+    model = choice.model,
+    thinking = choice.thinking or "off",
   }
-  block.cache.modal = nil
+  local display = choice.name or choice.model or "model"
   if block.state.mode == "start" then
-    block.cache.start_model = choice
-    block.cache.start_thinking = choice.thinking
-    set_toast(block, "Model: " .. m.name)
+    block.cache.start_model = payload
+    block.cache.start_thinking = payload.thinking
+    set_toast(block, "Model: " .. display)
   elseif block.state.mode == "chat" and block.state.session ~= "" then
     bridge.request("set_model", {
       session = block.state.session,
       conversation = tostring(block.state.conversation or "1"),
-      model = choice,
+      model = payload,
     }, function(ok, err)
-      set_toast(block, ok and ("Model → " .. m.name .. " · " .. choice.thinking) or ("Model switch failed: " .. tostring(err)), not ok)
+      set_toast(block, ok and ("Model → " .. display .. " · " .. payload.thinking) or ("Model switch failed: " .. tostring(err)), not ok)
     end)
   end
   block:redraw()
@@ -920,7 +498,7 @@ local function load_earlier_messages(block)
   end
 
   block.cache.loading_earlier = true
-  block.cache.follow_tail = false
+  block.cache.transcript.follow_tail = false
   refresh_transcript(block, false)
   block:redraw()
 
@@ -954,7 +532,14 @@ local function run_slash_command(block, text)
   if not cmd then return false end
   local cl = cmd:lower()
 
-  if cl == "/compact" then
+  block.cache.slash_sel = 1
+  block.cache.slash_dismissed = false
+
+  if cl == "/clear" then
+    block.cache.composer.text = ""
+    block:redraw()
+    return true
+  elseif cl == "/compact" then
     if block.state.mode ~= "chat" then
       set_toast(block, "/compact works inside an active Chat session", true)
       return true
@@ -971,7 +556,8 @@ local function run_slash_command(block, text)
     return true
   elseif cl == "/model" then
     block.cache.composer.text = ""
-    open_model_picker(block)
+    block:redraw()
+    open_native_modal(block, "model")
     return true
   elseif cl == "/terminal" or cl == "/term" then
     block.cache.composer.text = ""
@@ -1021,11 +607,13 @@ local function run_slash_command(block, text)
     return true
   elseif cl == "/inbox" then
     block.cache.composer.text = ""
-    navigate_to(block, { mode = "inbox", title = "Inbox" })
+    block:redraw()
+    open_native_modal(block, "inbox", { mode = "inbox", title = "Inbox" })
     return true
   elseif cl == "/search" then
     block.cache.composer.text = ""
-    navigate_to(block, { mode = "search", title = "Search" })
+    block:redraw()
+    open_native_modal(block, "search", { mode = "search", title = "Search" })
     return true
   end
   return false
@@ -1036,6 +624,18 @@ local function submit_chat_or_start(block)
   if text:match("^%s*$") then return end
 
   if text:sub(1, 1) == "/" then
+    -- If user typed args (e.g. "/compact keep details"), run full text;
+    -- otherwise if slash popup is open with a highlighted command, run that command!
+    local has_args = text:find("%s+%S") ~= nil
+    if not has_args then
+      local matches = match_slash_commands(text, block.cache.slash_dismissed)
+      if matches and #matches > 0 then
+        local chosen = matches[block.cache.slash_sel or 1] or matches[1]
+        if chosen and run_slash_command(block, chosen.cmd) then
+          return
+        end
+      end
+    end
     if run_slash_command(block, text) then
       return
     end
@@ -1065,9 +665,7 @@ local function submit_chat_or_start(block)
       navigate_to(block, { mode = "chat", session = sid, title = title })
       hub.active_target = { mode = "chat", session = sid, title = title }
       hub.redraw_rails()
-      -- Instant optimistic display for first message!
       block.cache.optimistic = { text = text, sent_at = os.time() * 1000, baseline_id = 0 }
-      block.cache.follow_tail = true
       sync_spinner_timer(block)
       refresh_transcript(block, true)
       block:redraw()
@@ -1090,13 +688,12 @@ local function submit_chat_or_start(block)
     return
   end
 
-  -- Chat mode submit: Optimistic instant display + follow tail + spinner!
+  -- Chat mode submit: optimistic instant display + follow tail + spinner
   local data = block.cache.session_data
   local entries = (data and data.entries) or {}
   local last_id = (#entries > 0 and entries[#entries].id) or 0
   block.cache.composer.text = ""
   block.cache.optimistic = { text = text, sent_at = os.time() * 1000, baseline_id = last_id }
-  block.cache.follow_tail = true
   sync_spinner_timer(block)
   refresh_transcript(block, true)
   block:redraw()
@@ -1117,333 +714,77 @@ local function submit_chat_or_start(block)
   end)
 end
 
-local function handle_modal_key(block, ev)
-  local k, ch = ui.key_match(ev)
+-- Draw bordered interactive `/commands` popup list right above the composer.
+local function draw_slash_popup(block, popup_area, matches)
+  local st = ui.styles
+  local w = popup_area.width
+  local h = popup_area.height
+  if w < 10 or h < 3 then return end
 
-  if block.cache.modal == "figures" then
-    if ui.is_esc(ev) or ch == "q" or ch == "$" or k == "enter" then
-      block.cache.modal = nil
-      block:redraw()
-    end
-    return true
+  local top_row, rest = popup_area:cut_top(1)
+  local body_area, bot_row = rest:cut_bottom(1)
+
+  -- Top border: ╭─ Commands ───────── ↑↓ · Tab · ↵ ─╮
+  local title_txt = " Commands "
+  local hint_txt = w >= 42 and " ↑↓ · Tab · ↵ " or ""
+  local inner_w = w - 2
+  local left_dashes = 1
+  local rem = math.max(1, inner_w - left_dashes - rex.text.width(title_txt) - rex.text.width(hint_txt) - (hint_txt ~= "" and 1 or 0))
+  local top_spans = {
+    { text = "╭" .. string.rep("─", left_dashes), style = st.border_focus },
+    { text = title_txt, style = st.accent },
+    { text = string.rep("─", rem), style = st.border_focus },
+  }
+  if hint_txt ~= "" then
+    top_spans[#top_spans + 1] = { text = hint_txt, style = st.dim }
+    top_spans[#top_spans + 1] = { text = "─", style = st.border_focus }
+  end
+  top_spans[#top_spans + 1] = { text = "╮", style = st.border_focus }
+  ui.print_spans(top_row, 1, 1, top_spans)
+
+  -- Side borders + inner list
+  local left_b, mid_b = body_area:cut_left(2)
+  local inner, right_b = mid_b:cut_right(2)
+  for r = 1, body_area.height do
+    left_b:print(1, r, st.border_focus("│ "))
+    right_b:print(1, r, st.border_focus(" │"))
   end
 
-  if block.cache.modal == "model" then
-    if ui.is_esc(ev) then
-      block.cache.modal = nil
-      block:redraw()
-      return true
+  if #matches == 0 then
+    inner:print(1, 1, st.dim("No matching slash command"))
+    block.cache.slash_list = nil
+  else
+    if (block.cache.slash_sel or 1) > #matches then
+      block.cache.slash_sel = #matches
+    elseif (block.cache.slash_sel or 1) < 1 then
+      block.cache.slash_sel = 1
     end
-    local filtered = filter_models(block.cache.modal_models, block.cache.model_search_field.text)
-    if k == "down" or k == "ctrl+j" or (ev and ev.ctrl and k == "j") then
-      block.cache.modal_sel = math.min(math.max(1, #filtered), (block.cache.modal_sel or 1) + 1)
-      block:redraw()
-      return true
-    elseif k == "up" or k == "ctrl+k" or (ev and ev.ctrl and k == "k") then
-      block.cache.modal_sel = math.max(1, (block.cache.modal_sel or 1) - 1)
-      block:redraw()
-      return true
-    elseif k == "tab" then
-      local cur = block.cache.modal_thinking or "medium"
-      local idx = 4
-      for i, lvl in ipairs(THINKING_LEVELS) do
-        if lvl == cur then idx = (i % #THINKING_LEVELS) + 1 break end
-      end
-      block.cache.modal_thinking = THINKING_LEVELS[idx]
-      block:redraw()
-      return true
-    elseif k == "enter" then
-      apply_model_choice(block, filtered[block.cache.modal_sel or 1])
-      return true
-    else
-      block.cache.model_search_field:key(ev)
-      block.cache.modal_sel = 1
-      block:redraw()
-      return true
+    local litems = {}
+    for _, c in ipairs(matches) do
+      litems[#litems + 1] = {
+        st.cmd_name(c.cmd),
+        st.dim(c.args or ""),
+        st.plain(c.desc or ""),
+      }
     end
+    block.cache.slash_list = inner:list{
+      items = litems,
+      columns = {
+        { width = 11 },
+        { width = 8 },
+        { width = "auto" },
+      },
+      selected = block.cache.slash_sel or 1,
+    }
   end
 
-  if ui.is_esc(ev) or ch == "q" then
-    block.cache.modal = nil
-    block:redraw()
-    return true
-  end
-
-  if block.cache.modal == "add_pane" then
-    local items = build_add_pane_items(block)
-    local num = tonumber(ch)
-    if num and num >= 1 and num <= #items then
-      execute_add_pane(block, items[num])
-      return true
-    elseif ch == "j" or k == "down" then
-      block.cache.modal_sel = math.min(#items, (block.cache.modal_sel or 1) + 1)
-      block:redraw()
-      return true
-    elseif ch == "k" or k == "up" then
-      block.cache.modal_sel = math.max(1, (block.cache.modal_sel or 1) - 1)
-      block:redraw()
-      return true
-    elseif k == "enter" then
-      execute_add_pane(block, items[block.cache.modal_sel or 1])
-      return true
-    end
-    return true
-  end
-
-  if block.cache.modal == "subagents" then
-    local items = build_subagent_items(block)
-    if ch == "j" or k == "down" then
-      block.cache.modal_sel = math.min(math.max(1, #items), (block.cache.modal_sel or 1) + 1)
-      block:redraw()
-      return true
-    elseif ch == "k" or k == "up" then
-      block.cache.modal_sel = math.max(1, (block.cache.modal_sel or 1) - 1)
-      block:redraw()
-      return true
-    elseif k == "enter" then
-      local it = items[block.cache.modal_sel or 1]
-      if it then
-        block.cache.modal = nil
-        navigate_to(block, {
-          mode = "chat",
-          session = block.state.session,
-          conversation = it.conversation,
-          title = block.state.title,
-        })
-      end
-      return true
-    elseif ch == "o" then
-      local it = items[block.cache.modal_sel or 1]
-      if it then
-        block.cache.modal = nil
-        ui.open_split(block.id, "com.enkelm.piroam.main", it.name, {
-          mode = "chat",
-          session = block.state.session,
-          conversation = it.conversation,
-          title = it.name,
-        }, { direction = "horizontal", side = "after", ratio = 0.5 })
-        block:redraw()
-      end
-      return true
-    end
-    return true
-  end
-
-  return false
+  -- Bottom border
+  bot_row:print(1, 1, st.border_focus("╰" .. string.rep("─", math.max(1, w - 2)) .. "╯"))
 end
 
-local function draw_modal(block, frame)
-  local st = ui.styles
-  local col = ui.center_column(frame, 76)
-  block.cache.modal_list = nil
-  block.cache.modal_thinking_hit = nil
-
-  if block.cache.modal == "add_pane" then
-    local top, rest = col:cut_top(2)
-    top:row(1):print(1, 1, st.bold("+ Add Pane to Session"))
-    top:row(1):print_right(1, st.dim("Esc to close"))
-    ui.hline(top:row(2), 1, st.divider)
-    local items = build_add_pane_items(block)
-    block.cache.modal_items = items
-    local litems = {}
-    for _, it in ipairs(items) do
-      litems[#litems + 1] = { st.bold(it.label), st.dim(it.desc) }
-    end
-    block.cache.modal_list = rest:list{
-      items = litems,
-      columns = { { width = 30 }, { width = "auto" } },
-      selected = block.cache.modal_sel or 1,
-    }
-    return
-  end
-
-  if block.cache.modal == "model" then
-    local top, rest = col:cut_top(2)
-    top:row(1):print(1, 1, st.bold("Choose a model"))
-    local think_str = "Thinking: " .. tostring(block.cache.modal_thinking or "medium") .. " (Tab)"
-    top:row(1):print_right(1, st.accent(think_str))
-    local col_margin = frame.width > 76 and math.floor((frame.width - 76) / 2) or 0
-    local tx2 = col_margin + col.width
-    local tx1 = math.max(col_margin + 1, tx2 - rex.text.width(think_str) + 1)
-    block.cache.modal_thinking_hit = { y = 3, x1 = tx1, x2 = tx2 }
-    ui.hline(top:row(2), 1, st.divider)
-
-    -- Live search field row
-    local srow, after_s = rest:cut_top(2)
-    srow:row(1):print(1, 1, st.accent("⌕ "))
-    local _, sfield = srow:row(1):cut_left(2)
-    sfield:field(block.cache.model_search_field, {
-      focused = true,
-      placeholder = "Filter models (sonnet, opus, gpt, gemini…)",
-    })
-    ui.hline(srow:row(2), 1, st.divider)
-
-    local mid, foot = after_s:cut_bottom(1)
-    local filtered = filter_models(block.cache.modal_models, block.cache.model_search_field.text)
-    block.cache.modal_filtered_models = filtered
-    if (block.cache.modal_sel or 1) > #filtered then
-      block.cache.modal_sel = math.max(1, #filtered)
-    end
-
-    if #filtered == 0 then
-      mid:print(2, 2, st.dim("No matching models."))
-    else
-      local litems = {}
-      for _, m in ipairs(filtered) do
-        local ctx_str = m.contextWindow > 0 and ui.format_tokens(m.contextWindow) or "—"
-        litems[#litems + 1] = {
-          m.name,
-          st.dim(m.provider_name),
-          st.dim(ctx_str),
-          m.reasoning and st.accent("think") or st.dim(""),
-        }
-      end
-      block.cache.modal_list = mid:list{
-        items = litems,
-        columns = {
-          { title = "Model", width = "auto" },
-          { title = "Provider", width = 18 },
-          { title = "Ctx", width = 7 },
-          { title = "Mode", width = 6 },
-        },
-        selected = block.cache.modal_sel or 1,
-      }
-    end
-    foot:hints{
-      { key = "Type", label = "filter" },
-      { key = "↑↓/^J^K", label = "move" },
-      { key = "Tab", label = "thinking" },
-      { key = "↵", label = "select" },
-      { key = "Esc", label = "cancel" },
-    }
-    return
-  end
-
-  if block.cache.modal == "figures" then
-    local data = block.cache.session_data or {}
-    local f = data.figures or {}
-    local m = data.model or {}
-    local used = tonumber(f.contextUsed) or 0
-    local win = tonumber(f.contextWindow) or 0
-    local free = win > 0 and math.max(0, win - used) or 0
-    local pct = win > 0 and math.floor(((used / win) * 100) + 0.5) or 0
-    local bar, bar_st = ui.meter(used, win, 24)
-
-    local top, rest = col:cut_top(2)
-    top:row(1):print(1, 1, st.bold("$ Context, Cache & Cost"))
-    top:row(1):print_right(1, st.dim("Esc to close"))
-    ui.hline(top:row(2), 1, st.divider)
-
-    local mid, foot = rest:cut_bottom(1)
-    local function print_row_pairs(y_row, pairs_list)
-      local x = 4
-      for _, p in ipairs(pairs_list) do
-        local lbl, val, vst = p[1], tostring(p[2] or ""), p[3] or st.plain
-        mid:print(x, y_row, st.dim(lbl))
-        x = x + rex.text.width(lbl)
-        mid:print(x, y_row, vst(val))
-        x = x + rex.text.width(val) + 4
-      end
-    end
-
-    local y = 2
-    mid:print(2, y, st.bold("Context Window"))
-    y = y + 1
-    mid:print(4, y, bar_st(bar))
-    mid:print(30, y, st.bold(win > 0 and (tostring(pct) .. "% used") or "—"))
-    y = y + 1
-    print_row_pairs(y, {
-      { "Used: ", ui.format_tokens(used), st.plain },
-      { "Free: ", win > 0 and ui.format_tokens(free) or "—", st.plain },
-      { "Window: ", win > 0 and ui.format_tokens(win) or "—", st.plain },
-    })
-    y = y + 2
-
-    mid:print(2, y, st.bold("Prompt Cache"))
-    y = y + 1
-    local ch_str = f.cacheHitPct ~= nil and (tostring(f.cacheHitPct) .. "%") or "—"
-    print_row_pairs(y, {
-      { "Cache hit rate: ", ch_str, st.accent },
-    })
-    y = y + 1
-    print_row_pairs(y, {
-      { "Cache read: ", ui.format_tokens(f.totalCacheRead), st.plain },
-      { "Cache write: ", ui.format_tokens(f.totalCacheWrite), st.plain },
-    })
-    y = y + 2
-
-    mid:print(2, y, st.bold("Token Breakdown (Session Total)"))
-    y = y + 1
-    local tot_tok = (tonumber(f.totalInput) or 0) + (tonumber(f.totalOutput) or 0)
-      + (tonumber(f.totalCacheRead) or 0) + (tonumber(f.totalCacheWrite) or 0)
-    print_row_pairs(y, {
-      { "Input: ", ui.format_tokens(f.totalInput), st.plain },
-      { "Output: ", ui.format_tokens(f.totalOutput), st.plain },
-      { "Total: ", ui.format_tokens(tot_tok), st.bold },
-    })
-    y = y + 2
-
-    mid:print(2, y, st.bold("Cost & Active Model"))
-    y = y + 1
-    print_row_pairs(y, {
-      { "Total cost: ", ui.format_cost(f.totalCost), st.ok_bold },
-    })
-    y = y + 1
-    local m_lbl = m.model and (tostring(m.model) .. (m.thinking and m.thinking ~= "off" and (" · " .. m.thinking) or "")) or "(none)"
-    print_row_pairs(y, {
-      { "Model: ", m_lbl, st.plain },
-    })
-
-    foot:hints{
-      { key = "Esc/q/$", label = "close" },
-    }
-    return
-  end
-
-  if block.cache.modal == "subagents" then
-    local top, rest = col:cut_top(2)
-    top:row(1):print(1, 1, st.bold("▸ Conversations & Subagents"))
-    top:row(1):print_right(1, st.dim("Esc to close"))
-    ui.hline(top:row(2), 1, st.divider)
-    local mid, foot = rest:cut_bottom(1)
-    local items = build_subagent_items(block)
-    block.cache.modal_subagents = items
-    if #items == 0 then
-      mid:print(2, 2, st.dim("No subagents in this session."))
-    else
-      local litems = {}
-      for _, it in ipairs(items) do
-        local badge, bst
-        if it.status == "running" then badge, bst = "● running", st.warn_bold
-        elseif it.status == "failed" then badge, bst = "✕ failed", st.err_bold
-        elseif it.status == "done" then badge, bst = "✓ done", st.ok
-        else badge, bst = "○ idle", st.dim end
-        local nm = (it.current and "▸ " or "  ") .. it.name
-        litems[#litems + 1] = {
-          it.current and st.bold(nm) or st.plain(nm),
-          bst(badge),
-          st.dim(it.model),
-          st.dim("#" .. it.conversation),
-        }
-      end
-      block.cache.modal_list = mid:list{
-        items = litems,
-        columns = {
-          { title = "Conversation", width = "auto" },
-          { title = "Status", width = 11 },
-          { title = "Model", width = 22 },
-          { title = "Key", width = 6 },
-        },
-        selected = block.cache.modal_sel or 1,
-      }
-    end
-    foot:hints{
-      { key = "↵", label = "switch" },
-      { key = "o", label = "open split" },
-      { key = "j/k", label = "move" },
-      { key = "Esc", label = "close" },
-    }
-  end
+local function slash_popup_height(matches)
+  if not matches then return 0 end
+  return math.min(7, math.max(1, #matches)) + 2
 end
 
 local function draw_composer_dock(block, area, opts, start_y)
@@ -1456,6 +797,8 @@ local function draw_composer_dock(block, area, opts, start_y)
   local cur_y = start_y or 1
 
   block.cache.hit = block.cache.hit or {}
+  block.cache.slash_list = nil
+  block.cache.slash_matches = slash_matches
 
   -- Dock row above composer (Chat only: Subagents / Follow left, Detail/Bell right)
   if opts.show_dock ~= false then
@@ -1475,39 +818,31 @@ local function draw_composer_dock(block, area, opts, start_y)
       local fw = rex.text.width(f_lbl)
       block.cache.hit.follow = { y = cur_y, x1 = col_x0 + lx, x2 = col_x0 + lx + fw - 1 }
     end
-    local detail_lbl = "Detail:" .. (DETAIL_NAMES[block.state.detail_level or 2] or "Standard") .. " · 🔔"
-    dock_row:print_right(1, st.dim(detail_lbl))
-    local dw = rex.text.width(detail_lbl)
-    block.cache.hit.detail = { y = cur_y, x1 = col_x0 + col.width - dw + 1, x2 = col_x0 + col.width }
+    local dname = DETAIL_NAMES[block.state.detail_level or 2] or "Standard"
+    local detail_full = "Detail:" .. dname .. " · 🔔"
+    local dw = rex.text.width(detail_full)
+    local dx = math.max(1, col.width - dw + 1)
+    ui.print_spans(dock_row, dx, 1, {
+      { text = "Detail:", style = st.dim },
+      { text = dname, style = st.cyan },
+      { text = " · 🔔", style = st.dim },
+    })
+    block.cache.hit.detail = { y = cur_y, x1 = col_x0 + dx, x2 = col_x0 + col.width }
     cur_y = cur_y + 1
   end
 
-  -- Inline slash-command hint bar when composer starts with `/`
+  -- Interactive bordered `/commands` popup list directly above composer
   if slash_matches then
-    local srow
-    srow, y_area = y_area:cut_top(1)
-    if #slash_matches == 0 then
-      srow:print(2, 1, st.dim("No matching slash command"))
-    else
-      local parts = {}
-      local max_w = math.max(20, srow.width - 4)
-      local used_w = 0
-      for i, c in ipairs(slash_matches) do
-        local seg = (i == 1 and (c.usage .. " (" .. c.desc .. ")") or c.cmd)
-        local add_w = rex.text.width(seg) + (i > 1 and 3 or 0)
-        if used_w + add_w > max_w then break end
-        parts[#parts + 1] = seg
-        used_w = used_w + add_w
-      end
-      srow:print(2, 1, st.accent(table.concat(parts, " · ")))
-      if srow.width >= 50 then
-        srow:print_right(1, st.dim("Tab ↹"))
-      end
+    local pop_h = slash_popup_height(slash_matches)
+    if y_area.height > pop_h + 4 then
+      local pop_area
+      pop_area, y_area = y_area:cut_top(pop_h)
+      draw_slash_popup(block, pop_area, slash_matches)
+      cur_y = cur_y + pop_h
     end
-    cur_y = cur_y + 1
   end
 
-  -- Warning banner (1:1 from screenshot: "⚠ No model is chosen      Choose model")
+  -- Warning banner ("⚠ No model is chosen      Choose model (^P)")
   if has_warning then
     local wrow
     wrow, y_area = y_area:cut_top(1)
@@ -1520,15 +855,15 @@ local function draw_composer_dock(block, area, opts, start_y)
 
   -- Composer Box: top border + input row + bottom action row + bottom border
   local comp_y1 = cur_y
+  local b_st = block.cache.composing and st.border_focus or st.border_dim
   local box_top, after_top = y_area:cut_top(1)
   local w = box_top.width
   if w >= 4 then
-    box_top:print(1, 1, (block.cache.composing and st.plain or st.dim)("╭" .. string.rep("─", w - 2) .. "╮"))
+    box_top:print(1, 1, b_st("╭" .. string.rep("─", w - 2) .. "╮"))
   end
   cur_y = cur_y + 1
 
   local in_row, after_in = after_top:cut_top(1)
-  local b_st = block.cache.composing and st.plain or st.dim
   in_row:print(1, 1, b_st("│ "))
   local _, inner = in_row:cut_left(2)
   local field_area, right_border = inner:cut_right(2)
@@ -1541,13 +876,17 @@ local function draw_composer_dock(block, area, opts, start_y)
 
   local act_row, after_act = after_in:cut_top(1)
   act_row:print(1, 1, b_st("│ "))
-  act_row:print(3, 1, st.bold("+"))
+  act_row:print(3, 1, st.plus_action("+"))
   if opts.busy then
-    local wb_lbl = " [" .. tostring(block.state.when_busy or "steer") .. " ^F]"
-    act_row:print(5, 1, st.dim(wb_lbl))
+    local wb = tostring(block.state.when_busy or "steer")
+    ui.print_spans(act_row, 5, 1, {
+      { text = "[", style = st.dim },
+      { text = wb, style = st.cyan },
+      { text = " ^F]", style = st.dim },
+    })
   end
   local send_str = opts.busy and "■ Stop (^C)" or "↑"
-  local send_st = opts.busy and st.err_bold or (block.cache.composing and st.bold or st.dim)
+  local send_st = opts.busy and st.stop_btn or (block.cache.composing and st.send_ok or st.dim)
   local sw = rex.text.width(send_str)
   local sx = math.max(5, act_row.width - sw - 2)
   act_row:print(sx, 1, send_st(send_str))
@@ -1564,32 +903,59 @@ local function draw_composer_dock(block, area, opts, start_y)
   block.cache.hit.composer = { y1 = comp_y1, y2 = cur_y, x1 = col_x0 + 1, x2 = col_x0 + col.width }
   cur_y = cur_y + 1
 
-  -- Meta footer directly beneath box
+  -- Meta footer directly beneath box (multi-colored ANSI spans)
   if meta_area.height >= 1 then
     local mrow = meta_area:row(1)
-    local model_lbl = opts.model_label or "Choose a model"
-    mrow:print(1, 1, opts.no_model and st.dim(model_lbl) or st.plain(model_lbl))
-    local mw = rex.text.width(model_lbl)
-    block.cache.hit.model_footer = { y = cur_y, x1 = col_x0 + 1, x2 = col_x0 + mw + 1 }
+    local left_spans = {}
+    local left_w = 0
+    if opts.model_name and opts.model_name ~= "" then
+      left_spans[#left_spans + 1] = { text = opts.model_name, style = st.model_name }
+      left_w = left_w + rex.text.width(opts.model_name)
+      if opts.model_thinking and opts.model_thinking ~= "" and opts.model_thinking ~= "off" then
+        left_spans[#left_spans + 1] = { text = " · ", style = st.dim }
+        left_spans[#left_spans + 1] = { text = opts.model_thinking, style = st.model_think }
+        left_w = left_w + 3 + rex.text.width(opts.model_thinking)
+      end
+    else
+      local ml = opts.model_label or "Choose a model"
+      left_spans[#left_spans + 1] = { text = ml, style = opts.no_model and st.warn or st.dim }
+      left_w = rex.text.width(ml)
+    end
+    ui.print_spans(mrow, 1, 1, left_spans)
+    block.cache.hit.model_footer = { y = cur_y, x1 = col_x0 + 1, x2 = col_x0 + left_w + 1 }
 
-    local right_meta = {}
+    -- Right-aligned colored metadata (Location · Context meter · Cache Hit · Cost)
+    local rspans = {}
+    local rw = 0
+    local function add_r(txt, style)
+      rspans[#rspans + 1] = { text = txt, style = style }
+      rw = rw + rex.text.width(txt)
+    end
     if opts.location_label and opts.location_label ~= "" then
-      right_meta[#right_meta + 1] = "🖥 " .. opts.location_label
+      add_r("🖥 " .. opts.location_label, st.location)
     end
     if opts.figures then
       local f = opts.figures
-      local bar = ui.meter(f.contextUsed, f.contextWindow, 5)
+      local bar, bar_st = ui.meter(f.contextUsed, f.contextWindow, 5)
       local ctx_str = ui.format_tokens(f.contextUsed) .. "/" .. (f.contextWindow > 0 and ui.format_tokens(f.contextWindow) or "—")
-      local ch_str = f.cacheHitPct ~= nil and ("CH " .. tostring(f.cacheHitPct) .. "%") or "CH —"
-      right_meta[#right_meta + 1] = bar .. " " .. ctx_str
-      right_meta[#right_meta + 1] = ch_str
-      right_meta[#right_meta + 1] = ui.format_cost(f.totalCost)
+      if rw > 0 then add_r("  ", st.plain) end
+      add_r(bar, bar_st)
+      add_r(" " .. ctx_str, st.dim)
+      add_r("  ", st.plain)
+      if f.cacheHitPct ~= nil then
+        add_r("CH " .. tostring(f.cacheHitPct) .. "%", st.cache_hit)
+      else
+        add_r("CH —", st.dim)
+      end
+      add_r("  ", st.plain)
+      add_r(ui.format_cost(f.totalCost), st.cost)
     end
-    local rstr = table.concat(right_meta, "  ")
-    mrow:print_right(1, st.dim(rstr))
-    if opts.figures and rstr ~= "" then
-      local rw = rex.text.width(rstr)
-      block.cache.hit.figures_footer = { y = cur_y, x1 = col_x0 + col.width - rw + 1, x2 = col_x0 + col.width }
+    if rw > 0 then
+      local rx = math.max(left_w + 3, col.width - rw + 1)
+      ui.print_spans(mrow, rx, 1, rspans, col.width)
+      if opts.figures then
+        block.cache.hit.figures_footer = { y = cur_y, x1 = col_x0 + rx, x2 = col_x0 + col.width }
+      end
     end
   end
 end
@@ -1609,29 +975,30 @@ local function draw_chat(block, frame)
   tbar:print(2, 1, st.tab_active(tab_lbl))
   local plus_x = 2 + rex.text.width(tab_lbl) + 2
   local term_n = #(data.terminals or {})
-  local plus_lbl = term_n > 0 and ("+  (Term:" .. tostring(term_n) .. ")") or "+"
-  tbar:print(plus_x, 1, st.dim(plus_lbl))
-  block.cache.hit.tab_plus = { y = 1, x1 = plus_x - 1, x2 = plus_x + rex.text.width(plus_lbl) + 1 }
+  tbar:print(plus_x, 1, st.plus_action("+"))
+  local plus_end = plus_x + 1
+  if term_n > 0 then
+    local t_lbl = "  (Term:" .. tostring(term_n) .. ")"
+    tbar:print(plus_x + 1, 1, st.cyan(t_lbl))
+    plus_end = plus_x + 1 + rex.text.width(t_lbl)
+  end
+  block.cache.hit.tab_plus = { y = 1, x1 = plus_x - 1, x2 = plus_end }
   if me_name ~= "" then
     tbar:print_right(1, st.dim(me_name .. " "))
   end
   ui.hline(top:row(2), 1, st.divider)
 
-  if block.cache.modal then
-    draw_modal(block, body)
-    return
-  end
-
   local no_model = (data.model == nil)
-  local slash_matches = block.cache.composing and match_slash_commands(block.cache.composer.text or "") or nil
-  local composer_h = 6 + (no_model and 1 or 0) + (slash_matches and 1 or 0)
+  local slash_matches = block.cache.composing and match_slash_commands(block.cache.composer.text or "", block.cache.slash_dismissed) or nil
+  local pop_h = slash_popup_height(slash_matches)
+  local composer_h = 6 + (no_model and 1 or 0) + pop_h
   local mid, hints_row = body:cut_bottom(1)
   local toast_row
   if block.cache.toast then mid, toast_row = mid:cut_bottom(1) end
   local comp_area
-  mid, comp_area = mid:cut_bottom(composer_h)
+  mid, comp_area = mid:cut_bottom(math.min(composer_h, math.max(6, mid.height - 2)))
 
-  -- Centered transcript column
+  -- Centered rich styled transcript column
   local tcol = ui.center_column(mid, 92)
   if block.cache.last_width ~= tcol.width then
     block.cache.last_width = tcol.width
@@ -1639,23 +1006,10 @@ local function draw_chat(block, frame)
       refresh_transcript(block, false)
     end
   end
-  tcol:text_view(block.cache.tv)
-  if block.cache.need_scroll_bottom then
-    block.cache.need_scroll_bottom = false
-    pcall(function() block.cache.tv:scroll(999999) end)
-    -- Schedule one redraw on next tick so scrolled viewport paints immediately
-    block:after(0, function() block:redraw() end)
-  end
+  block.cache.transcript:draw(tcol)
 
-  -- Composer Dock (starts at row 2 + mid.height + 1)
+  -- Composer Dock
   local comp_start_y = 2 + mid.height + 1
-  local model_lbl = "Choose a model"
-  if data.model and data.model.model then
-    model_lbl = tostring(data.model.model)
-    if data.model.thinking and data.model.thinking ~= "off" then
-      model_lbl = model_lbl .. " · " .. tostring(data.model.thinking)
-    end
-  end
   local loc_lbl = "This device"
   if data.location and data.location.folder then
     local f = data.location.folder
@@ -1671,11 +1025,13 @@ local function draw_chat(block, frame)
   draw_composer_dock(block, comp_area, {
     no_model = no_model,
     busy = (data.live and data.live.busy == true) or block.cache.optimistic ~= nil,
-    model_label = model_lbl,
+    model_name = data.model and data.model.model or nil,
+    model_thinking = data.model and data.model.thinking or nil,
+    model_label = "Choose a model",
     location_label = loc_lbl,
     figures = data.figures,
     subagent_count = #(data.subagents or {}),
-    follow_paused = block.cache.follow_tail == false,
+    follow_paused = block.cache.transcript.follow_tail == false,
     slash_matches = slash_matches,
     placeholder = block.cache.composing and "Message Pi… (or /command)" or "Press i to message Pi…",
   }, comp_start_y)
@@ -1708,7 +1064,7 @@ local function draw_chat(block, frame)
     if data.live and data.live.queued and #data.live.queued > 0 then
       h[#h + 1] = { key = "W", label = "withdraw" }
     end
-    if block.cache.follow_tail == false then
+    if block.cache.transcript.follow_tail == false then
       h[#h + 1] = { key = "G", label = "follow" }
     else
       h[#h + 1] = { key = "j/k", label = "scroll" }
@@ -1723,53 +1079,69 @@ local function draw_start(block, frame)
   block.cache.main_list = nil
 
   local top, body = frame:cut_top(2)
-  top:row(1):print(2, 1, st.bold("New Session"))
+  ui.print_spans(top:row(1), 2, 1, {
+    { text = "π ", style = st.pi_brand },
+    { text = "New Session", style = st.bold },
+  })
   local me_name = (hub.rail_data and hub.rail_data.me and hub.rail_data.me.name) or ""
   if me_name ~= "" then top:row(1):print_right(1, st.dim(me_name .. " ")) end
   ui.hline(top:row(2), 1, st.divider)
-
-  if block.cache.modal then
-    draw_modal(block, body)
-    return
-  end
 
   local mid, hints_row = body:cut_bottom(1)
   local toast_row
   if block.cache.toast then mid, toast_row = mid:cut_bottom(1) end
 
+  local slash_matches = block.cache.composing and match_slash_commands(block.cache.composer.text or "", block.cache.slash_dismissed) or nil
+  local pop_h = slash_popup_height(slash_matches)
   local col = ui.center_column(mid, 76)
-  local pad_top = math.max(1, math.floor((col.height - 13) / 2))
+  local needed_h = 12 + pop_h
+  local pad_top = math.max(1, math.floor((col.height - needed_h) / 2))
   local _, center = col:cut_top(pad_top)
 
   local heading = "What do you want to do?"
   local hpad = math.max(1, math.floor((center.width - #heading) / 2))
-  center:print(math.max(1, math.floor(center.width / 2)), 1, st.bold("π"))
+  center:print(math.max(1, math.floor(center.width / 2)), 1, st.pi_brand("π"))
   center:print(hpad, 3, st.bold(heading))
 
-  local where_str
+  local where_spans
+  local where_w
   if block.cache.start_project then
-    where_str = "Work on [" .. block.cache.start_project.name .. "]"
+    local p_txt = "[" .. block.cache.start_project.name .. "]"
+    where_spans = {
+      { text = "Work on ", style = st.dim },
+      { text = p_txt, style = st.project },
+    }
+    where_w = 8 + rex.text.width(p_txt)
     if block.cache.start_folder then
-      where_str = where_str .. " in [" .. ui.short_path(block.cache.start_folder) .. "]"
+      local f_txt = "[" .. ui.short_path(block.cache.start_folder) .. "]"
+      where_spans[#where_spans + 1] = { text = " in ", style = st.dim }
+      where_spans[#where_spans + 1] = { text = f_txt, style = st.location }
+      where_w = where_w + 4 + rex.text.width(f_txt)
     end
   elseif block.cache.start_folder then
-    where_str = "Work in [" .. ui.short_path(block.cache.start_folder) .. "]"
+    local f_txt = "[" .. ui.short_path(block.cache.start_folder) .. "]"
+    where_spans = {
+      { text = "Work in ", style = st.dim },
+      { text = f_txt, style = st.location },
+    }
+    where_w = 8 + rex.text.width(f_txt)
   else
-    where_str = "Work [without a project]"
+    where_spans = { { text = "Work [without a project]", style = st.dim } }
+    where_w = 24
   end
-  local wpad = math.max(1, math.floor((center.width - rex.text.width(where_str)) / 2))
-  center:print(wpad, 5, st.dim(where_str))
+  local wpad = math.max(1, math.floor((center.width - where_w) / 2))
+  ui.print_spans(center, wpad, 5, where_spans)
 
   local _, comp_area = center:cut_top(6)
   local comp_start_y = 2 + pad_top + 6 + 1
   local sm = block.cache.start_model
-  local model_lbl = sm and (sm.model .. (sm.thinking ~= "off" and (" · " .. sm.thinking) or "")) or "Choose a model (^P)"
-  local slash_matches = block.cache.composing and match_slash_commands(block.cache.composer.text or "") or nil
   draw_composer_dock(block, comp_area, {
     show_dock = false,
     no_model = false,
     slash_matches = slash_matches,
-    model_label = model_lbl,
+    model_name = sm and sm.model or nil,
+    model_thinking = sm and sm.thinking or nil,
+    model_label = "Choose a model (^P)",
     location_label = block.cache.start_folder and ui.short_path(block.cache.start_folder) or "This device",
     placeholder = "Message Pi… (or /command)",
   }, comp_start_y)
@@ -1795,34 +1167,37 @@ local function draw_home(block, frame)
   block.cache.main_list = nil
 
   local top, body = frame:cut_top(2)
-  top:row(1):print(2, 1, st.bold("π Pi Roam  Home"))
+  ui.print_spans(top:row(1), 2, 1, {
+    { text = "π ", style = st.pi_brand },
+    { text = "Pi Roam  Home", style = st.bold },
+  })
   top:row(1):print_right(1, st.dim(me_name .. " "))
   ui.hline(top:row(2), 1, st.divider)
 
   local mid, hints_row = body:cut_bottom(1)
   local col = ui.center_column(mid, 84)
   local col_x0 = mid.width > 84 and math.floor((mid.width - 84) / 2) or 0
-  col:print(2, 2, st.bold("Welcome, " .. me_name))
+  col:print(2, 2, st.h1("Welcome, " .. me_name))
   col:print(2, 3, st.dim("Craft anything, with anyone, anywhere — natively inside Rex."))
 
-  col:print(2, 5, st.bold("Apps"))
+  col:print(2, 5, st.h3("Apps"))
   local x = 4
   local home_chips = {}
   local chip_defs = {
-    { id = "start", label = "[1] New Session" },
-    { id = "inbox", label = "[2] Inbox (" .. tostring(#(data.inbox or {})) .. ")" },
-    { id = "settings", label = "[3] Settings" },
-    { id = "search", label = "[4] Search" },
+    { id = "start",    label = "[1] New Session", style = st.new_action },
+    { id = "inbox",    label = "[2] Inbox (" .. tostring(#(data.inbox or {})) .. ")", style = #(data.inbox or {}) > 0 and st.warn_bold or st.accent },
+    { id = "settings", label = "[3] Settings", style = st.thing },
+    { id = "search",   label = "[4] Search", style = st.search_action },
   }
   for _, c in ipairs(chip_defs) do
-    col:print(x, 6, st.accent(c.label))
+    col:print(x, 6, c.style(c.label))
     local cw = rex.text.width(c.label)
     home_chips[#home_chips + 1] = { id = c.id, y = 2 + 6, x1 = col_x0 + x, x2 = col_x0 + x + cw - 1 }
     x = x + cw + 3
   end
   block.cache.hit.home_chips = home_chips
 
-  col:print(2, 8, st.bold("Model Providers"))
+  col:print(2, 8, st.h3("Model Providers"))
   local y = 9
   local providers = data.models or {}
   if #providers == 0 then
@@ -1840,7 +1215,7 @@ local function draw_home(block, frame)
 
   local root_ws = data.workspaces and data.workspaces[""]
   local things = root_ws and root_ws.things or {}
-  col:print(2, y + 1, st.bold("Global Things (" .. tostring(#things) .. ")"))
+  col:print(2, y + 1, st.h3("Global Things (" .. tostring(#things) .. ")"))
   col:print(4, y + 2, st.dim("Press 3 to inspect/edit Global Things, or L in the Rail to toggle inline Things."))
 
   hints_row:hints{
@@ -1861,7 +1236,7 @@ local function draw_settings(block, frame)
   block.cache.main_list = nil
 
   local top, body = frame:cut_top(2)
-  top:row(1):print(2, 1, st.bold("⚙ " .. (block.state.title ~= "" and block.state.title or "Global Settings")))
+  top:row(1):print(2, 1, st.accent("⚙ " .. (block.state.title ~= "" and block.state.title or "Global Settings")))
   top:row(1):print_right(1, st.dim(tostring(#things) .. " things "))
   ui.hline(top:row(2), 1, st.divider)
 
@@ -1879,7 +1254,7 @@ local function draw_settings(block, frame)
       if th.fixed then flags[#flags + 1] = "fixed" end
       if th.hidden then flags[#flags + 1] = "disabled" end
       items[#items + 1] = {
-        st.thing(ui.kind_badge(th.kind)),
+        ui.kind_style(th.kind)(ui.kind_badge(th.kind)),
         th.name or "(unnamed)",
         st.dim(ui.short_kind(th.kind)),
         st.dim(table.concat(flags, " ")),
@@ -1914,7 +1289,7 @@ local function draw_inbox(block, frame)
   block.cache.main_list = nil
 
   local top, body = frame:cut_top(2)
-  top:row(1):print(2, 1, st.bold("📥 Inbox · Waiting for me (" .. tostring(#reqs) .. ")"))
+  top:row(1):print(2, 1, (#reqs > 0 and st.warn_bold or st.ok_bold)("📥 Inbox · Waiting for me (" .. tostring(#reqs) .. ")"))
   ui.hline(top:row(2), 1, st.divider)
 
   local mid, hints_row = body:cut_bottom(1)
@@ -1923,13 +1298,13 @@ local function draw_inbox(block, frame)
 
   if #reqs == 0 then
     local col = ui.center_column(mid, 60)
-    col:print(2, 3, st.ok_bold("All caught up"))
+    col:print(2, 3, st.ok_bold("✓ All caught up"))
     col:print(2, 4, st.dim("No agent requests are waiting for your response."))
   else
     local items = {}
     for _, req in ipairs(reqs) do
       local title = type(req.title) == "string" and req.title or req.type or req.request
-      items[#items + 1] = { st.warn_bold("▲"), title, st.dim(req.place or ""), st.dim(req.asker or "") }
+      items[#items + 1] = { st.warn_bold("▲"), title, st.link(req.place or ""), st.dim(req.asker or "") }
     end
     block.cache.main_list = mid:list{
       items = items,
@@ -1958,7 +1333,7 @@ local function draw_search(block, frame)
   block.cache.main_list = nil
 
   local top, body = frame:cut_top(2)
-  top:row(1):print(2, 1, st.bold("⌕ Search Pi Roam"))
+  top:row(1):print(2, 1, st.search_action("⌕ Search Pi Roam"))
   ui.hline(top:row(2), 1, st.divider)
 
   local srow, rest = body:cut_top(2)
@@ -1977,7 +1352,7 @@ local function draw_search(block, frame)
     for _, h in ipairs(hits) do
       local title = (h.place and h.place.title) or h.session or "Session"
       local snip = (h.snippet or ""):gsub("%s+", " ")
-      items[#items + 1] = { st.bold(title), snip, st.dim(ui.time_ago(h.messageAt)) }
+      items[#items + 1] = { st.accent(title), snip, st.dim(ui.time_ago(h.messageAt)) }
     end
     block.cache.main_list = mid:list{
       items = items,
@@ -2007,8 +1382,11 @@ local function draw_thing(block, frame)
   block.cache.main_list = nil
 
   local top, body = frame:cut_top(2)
-  top:row(1):print(2, 1, st.bold("π " .. title))
-  top:row(1):print_right(1, st.thing(ui.kind_badge(kind) .. " · " .. ui.short_kind(kind) .. " "))
+  ui.print_spans(top:row(1), 2, 1, {
+    { text = "π ", style = st.pi_brand },
+    { text = title, style = st.bold },
+  })
+  top:row(1):print_right(1, ui.kind_style(kind)(ui.kind_badge(kind) .. " · " .. ui.short_kind(kind) .. " "))
   ui.hline(top:row(2), 1, st.divider)
 
   local mid, hints_row = body:cut_bottom(1)
@@ -2069,6 +1447,18 @@ local function in_rect(x, y, r)
   return y >= r.y1 and y <= r.y2 and x >= r.x1 and x <= r.x2
 end
 
+local function move_slash_sel(block, delta)
+  local matches = match_slash_commands(block.cache.composer.text or "", block.cache.slash_dismissed)
+  if not matches or #matches == 0 then return false end
+  local cur = block.cache.slash_sel or 1
+  local nxt = cur + delta
+  if nxt < 1 then nxt = #matches
+  elseif nxt > #matches then nxt = 1 end
+  block.cache.slash_sel = nxt
+  block:redraw()
+  return true
+end
+
 function M.register()
   rex.block_type{
     name = "com.enkelm.piroam.main",
@@ -2091,13 +1481,45 @@ function M.register()
       block.state.when_busy = block.state.when_busy or "steer"
       block.cache.composer = rex.tui.field()
       block.cache.search_field = rex.tui.field()
-      block.cache.model_search_field = rex.tui.field()
       block.cache.tv = rex.tui.text_view()
       block.cache.tv.wrap = true
+      block.cache.transcript = transcript.new({ follow_tail = true })
 
       hub.register_main(block, function(target)
         navigate_to(block, target)
-      end)
+      end, {
+        get_session_data = function() return block.cache.session_data end,
+        get_state = function()
+          return {
+            mode = block.state.mode,
+            session = block.state.session,
+            conversation = block.state.conversation,
+            title = block.state.title,
+            start_model = block.cache.start_model,
+            start_thinking = block.cache.start_thinking,
+          }
+        end,
+        apply_model = function(choice) apply_model_choice(block, choice) end,
+        execute_add_pane = function(item) execute_add_pane(block, item) end,
+        switch_conversation = function(conv_key, name, open_split)
+          if open_split then
+            ui.open_split(block.id, "com.enkelm.piroam.main", name or "Subagent", {
+              mode = "chat",
+              session = block.state.session,
+              conversation = tostring(conv_key),
+              title = name or block.state.title,
+            }, { direction = "horizontal", side = "after", ratio = 0.5 })
+          else
+            navigate_to(block, {
+              mode = "chat",
+              session = block.state.session,
+              conversation = tostring(conv_key),
+              title = block.state.title,
+            })
+          end
+        end,
+        set_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+      })
 
       bridge.on_status("main:" .. block.id, function() block:redraw() end)
 
@@ -2122,13 +1544,6 @@ function M.register()
         local txt = type(ev) == "table" and (ev.text or ev.data) or (type(ev) == "string" and ev or "")
         if txt == "" then return end
         local mode = block.state.mode or "start"
-        if block.cache.modal == "model" then
-          local clean = txt:gsub("[\r\n]+", " ")
-          pcall(function() block.cache.model_search_field:insert(clean) end)
-          block.cache.modal_sel = 1
-          block:redraw()
-          return
-        end
         if mode == "search" then
           local clean = txt:gsub("[\r\n]+", " ")
           block.cache.composing = true
@@ -2139,6 +1554,8 @@ function M.register()
         if mode == "chat" or mode == "start" then
           block.cache.composing = true
           pcall(function() block.cache.composer:insert(txt) end)
+          block.cache.slash_dismissed = false
+          block.cache.slash_sel = 1
           block:redraw()
         end
       end,
@@ -2146,61 +1563,41 @@ function M.register()
         if not ev then return end
         local kind = ev.kind or ev.action or ev.type or ""
         local btn = ev.button
-        if kind ~= "press" or (btn ~= nil and btn ~= "left") then return end
-
-        local x = tonumber(ev.x) or 0
-        local y = tonumber(ev.y) or 0
         local mode = block.state.mode or "start"
-        local hit = block.cache.hit or {}
 
-        -- Active modals take click priority
-        if block.cache.modal then
-          if block.cache.modal == "figures" then
-            block.cache.modal = nil
+        -- Mouse wheel scrolling in Chat transcript
+        if mode == "chat" and (kind == "scroll" or btn == "wheel_up" or btn == "wheel_down") then
+          local delta = tonumber(ev.delta) or (btn == "wheel_up" and -3 or (btn == "wheel_down" and 3 or 0))
+          if delta ~= 0 then
+            block.cache.transcript:scroll_by(delta)
             block:redraw()
-            return
-          end
-          if block.cache.modal == "model" and in_rect(x, y, block.cache.modal_thinking_hit) then
-            local cur = block.cache.modal_thinking or "medium"
-            local idx = 4
-            for i, lvl in ipairs(THINKING_LEVELS) do
-              if lvl == cur then idx = (i % #THINKING_LEVELS) + 1 break end
-            end
-            block.cache.modal_thinking = THINKING_LEVELS[idx]
-            block:redraw()
-            return
-          end
-          if block.cache.modal_list then
-            local ok, idx = pcall(function() return block.cache.modal_list:at(x, y) end)
-            if ok and type(idx) == "number" and idx >= 1 then
-              block.cache.modal_sel = idx
-              if block.cache.modal == "add_pane" then
-                execute_add_pane(block, (block.cache.modal_items or {})[idx])
-              elseif block.cache.modal == "model" then
-                apply_model_choice(block, (block.cache.modal_filtered_models or {})[idx])
-              elseif block.cache.modal == "subagents" then
-                local it = (block.cache.modal_subagents or {})[idx]
-                if it then
-                  block.cache.modal = nil
-                  navigate_to(block, {
-                    mode = "chat",
-                    session = block.state.session,
-                    conversation = it.conversation,
-                    title = block.state.title,
-                  })
-                end
-              end
-              return
-            end
           end
           return
         end
 
-        -- Chat top tab bar '+' button
+        if kind ~= "press" or (btn ~= nil and btn ~= "left") then return end
+
+        local x = tonumber(ev.x) or 0
+        local y = tonumber(ev.y) or 0
+        local hit = block.cache.hit or {}
+
+        -- Click on interactive `/commands` popup row executes immediately
+        if (mode == "chat" or mode == "start") and block.cache.slash_list then
+          local ok, idx = pcall(function() return block.cache.slash_list:at(x, y) end)
+          if ok and type(idx) == "number" and idx >= 1 then
+            local matches = block.cache.slash_matches or {}
+            local chosen = matches[idx]
+            if chosen then
+              block.cache.slash_sel = idx
+              run_slash_command(block, chosen.cmd)
+              return
+            end
+          end
+        end
+
+        -- Chat top tab bar '+' button -> native floating Add Pane window
         if mode == "chat" and in_rect(x, y, hit.tab_plus) then
-          block.cache.modal = "add_pane"
-          block.cache.modal_sel = 1
-          block:redraw()
+          open_native_modal(block, "add_pane")
           return
         end
 
@@ -2213,25 +1610,20 @@ function M.register()
             return
           end
           if in_rect(x, y, hit.warn_model) or in_rect(x, y, hit.model_footer) then
-            open_model_picker(block)
+            open_native_modal(block, "model")
             return
           end
           if in_rect(x, y, hit.figures_footer) and mode == "chat" then
-            block.cache.modal = "figures"
-            block:redraw()
+            open_native_modal(block, "figures")
             return
           end
           if in_rect(x, y, hit.follow) and mode == "chat" then
-            block.cache.follow_tail = true
-            block.cache.need_scroll_bottom = true
-            pcall(function() block.cache.tv:scroll(999999) end)
+            block.cache.transcript:scroll_bottom()
             block:redraw()
             return
           end
           if in_rect(x, y, hit.subagents) and mode == "chat" then
-            block.cache.modal = "subagents"
-            block.cache.modal_sel = 1
-            block:redraw()
+            open_native_modal(block, "subagents")
             return
           end
           if in_rect(x, y, hit.detail) and mode == "chat" then
@@ -2252,9 +1644,9 @@ function M.register()
           for _, c in ipairs(hit.home_chips or {}) do
             if in_rect(x, y, c) then
               if c.id == "start" then navigate_to(block, { mode = "start" })
-              elseif c.id == "inbox" then navigate_to(block, { mode = "inbox" })
+              elseif c.id == "inbox" then open_native_modal(block, "inbox", { mode = "inbox", title = "Inbox" })
               elseif c.id == "settings" then navigate_to(block, { mode = "settings", workspace = "", title = "Global Settings" })
-              elseif c.id == "search" then navigate_to(block, { mode = "search" }) end
+              elseif c.id == "search" then open_native_modal(block, "search", { mode = "search", title = "Search" }) end
               return
             end
           end
@@ -2295,19 +1687,13 @@ function M.register()
     keys = {
       ["ctrl+p"] = function(block)
         local m = block.state.mode or "start"
-        if m == "chat" or m == "start" then open_model_picker(block) end
+        if m == "chat" or m == "start" then open_native_modal(block, "model") end
       end,
       ["ctrl+n"] = function(block)
-        if block.state.mode == "chat" then
-          block.cache.modal = "add_pane"
-          block.cache.modal_sel = 1
-          block:redraw()
-        end
+        if block.state.mode == "chat" then open_native_modal(block, "add_pane") end
       end,
       ["ctrl+t"] = function(block)
-        if block.state.mode == "chat" then
-          execute_add_pane(block, { id = "pi_term" })
-        end
+        if block.state.mode == "chat" then execute_add_pane(block, { id = "pi_term" }) end
       end,
       ["ctrl+c"] = function(block)
         if block.state.mode == "chat" then
@@ -2335,12 +1721,18 @@ function M.register()
           end
         end
       end,
-      ["ctrl+k"] = function(block)
-        if block.cache.modal == "model" then
-          handle_modal_key(block, { key = "k", ctrl = true })
-          return
+      ["ctrl+j"] = function(block)
+        local m = block.state.mode or "start"
+        if (m == "chat" or m == "start") and block.cache.composing then
+          move_slash_sel(block, 1)
         end
-        if block.state.mode == "start" then
+      end,
+      ["ctrl+k"] = function(block)
+        local m = block.state.mode or "start"
+        if (m == "chat" or m == "start") and block.cache.composing then
+          if move_slash_sel(block, -1) then return end
+        end
+        if m == "start" then
           local root = hub.rail_data and hub.rail_data.workspaces and hub.rail_data.workspaces[""]
           local projs = {}
           for _, c in ipairs(root and root.children or {}) do
@@ -2361,34 +1753,16 @@ function M.register()
           end
         end
       end,
-      ["ctrl+j"] = function(block)
-        if block.cache.modal == "model" then
-          handle_modal_key(block, { key = "j", ctrl = true })
-        end
-      end,
     },
     key = function(block, ev)
       local k, ch = ui.key_match(ev)
-      if block.cache.modal then
-        handle_modal_key(block, ev)
-        return
-      end
-
       local mode = block.state.mode or "start"
 
       -- Global ctrl shortcuts inside Chat & Start (handles both ev.key == "ctrl+x" and ev.ctrl)
       if mode == "chat" or mode == "start" then
-        if k == "ctrl+p" or (ev and ev.ctrl and k == "p") then open_model_picker(block) return end
-        if (k == "ctrl+n" or (ev and ev.ctrl and k == "n")) and mode == "chat" then
-          block.cache.modal = "add_pane"
-          block.cache.modal_sel = 1
-          block:redraw()
-          return
-        end
-        if (k == "ctrl+t" or (ev and ev.ctrl and k == "t")) and mode == "chat" then
-          execute_add_pane(block, { id = "pi_term" })
-          return
-        end
+        if k == "ctrl+p" or (ev and ev.ctrl and k == "p") then open_native_modal(block, "model") return end
+        if (k == "ctrl+n" or (ev and ev.ctrl and k == "n")) and mode == "chat" then open_native_modal(block, "add_pane") return end
+        if (k == "ctrl+t" or (ev and ev.ctrl and k == "t")) and mode == "chat" then execute_add_pane(block, { id = "pi_term" }) return end
         if (k == "ctrl+c" or (ev and ev.ctrl and k == "c")) and mode == "chat" then
           bridge.request("chat_abort", { session = block.state.session, conversation = tostring(block.state.conversation or "1") }, function(ok, err)
             set_toast(block, ok and "Stopped" or tostring(err), not ok)
@@ -2412,33 +1786,47 @@ function M.register()
           end
           return
         end
-        if (k == "ctrl+k" or (ev and ev.ctrl and k == "k")) and mode == "start" then
-          local root = hub.rail_data and hub.rail_data.workspaces and hub.rail_data.workspaces[""]
-          local projs = {}
-          for _, c in ipairs(root and root.children or {}) do
-            if not c.leaf and c.kind ~= "pi.sessions.session" then projs[#projs + 1] = c end
-          end
-          if #projs == 0 then
-            set_toast(block, "No projects yet (press P in Rail to create one)")
-          else
-            local cur = block.cache.start_project
-            local idx = 1
-            if cur then
-              for i, p in ipairs(projs) do
-                if p.workspace == cur.workspace then idx = i + 1 break end
-              end
+        if (k == "ctrl+j" or (ev and ev.ctrl and k == "j")) and block.cache.composing then
+          if move_slash_sel(block, 1) then return end
+        end
+        if (k == "ctrl+k" or (ev and ev.ctrl and k == "k")) then
+          if block.cache.composing and move_slash_sel(block, -1) then return end
+          if mode == "start" then
+            local root = hub.rail_data and hub.rail_data.workspaces and hub.rail_data.workspaces[""]
+            local projs = {}
+            for _, c in ipairs(root and root.children or {}) do
+              if not c.leaf and c.kind ~= "pi.sessions.session" then projs[#projs + 1] = c end
             end
-            block.cache.start_project = projs[idx]
-            block:redraw()
+            if #projs == 0 then
+              set_toast(block, "No projects yet (press P in Rail to create one)")
+            else
+              local cur = block.cache.start_project
+              local idx = 1
+              if cur then
+                for i, p in ipairs(projs) do
+                  if p.workspace == cur.workspace then idx = i + 1 break end
+                end
+              end
+              block.cache.start_project = projs[idx]
+              block:redraw()
+            end
+            return
           end
-          return
         end
       end
 
-      -- Compose input routing for Chat & Start
+      -- Compose input routing for Chat & Start (with interactive /commands popup)
       if (mode == "chat" or mode == "start") and block.cache.composing then
+        local txt = block.cache.composer.text or ""
+        local slash_matches = match_slash_commands(txt, block.cache.slash_dismissed)
+
         if ui.is_esc(ev) then
-          if mode == "chat" and (block.cache.composer.text or "") == "" and block.cache.session_data and block.cache.session_data.live and block.cache.session_data.live.busy then
+          if slash_matches then
+            block.cache.slash_dismissed = true
+            block:redraw()
+            return
+          end
+          if mode == "chat" and txt == "" and block.cache.session_data and block.cache.session_data.live and block.cache.session_data.live.busy then
             bridge.request("chat_abort", { session = block.state.session, conversation = tostring(block.state.conversation or "1") })
             set_toast(block, "Stopped")
             return
@@ -2446,20 +1834,33 @@ function M.register()
           block.cache.composing = false
           block:redraw()
           return
+        elseif slash_matches and #slash_matches > 0 and k == "down" then
+          move_slash_sel(block, 1)
+          return
+        elseif slash_matches and #slash_matches > 0 and k == "up" then
+          move_slash_sel(block, -1)
+          return
         elseif k == "tab" then
-          local txt = block.cache.composer.text or ""
-          local matches = match_slash_commands(txt)
-          if matches and #matches > 0 then
-            local top_cmd = matches[1].cmd
-            block.cache.composer.text = top_cmd .. (top_cmd == "/compact" and " " or "")
-            block:redraw()
-            return
+          if slash_matches and #slash_matches > 0 then
+            local chosen = slash_matches[block.cache.slash_sel or 1] or slash_matches[1]
+            if chosen then
+              block.cache.composer.text = chosen.cmd .. (chosen.takes_args and " " or "")
+              block.cache.slash_sel = 1
+              block:redraw()
+              return
+            end
           end
         elseif k == "enter" then
           submit_chat_or_start(block)
           return
         else
+          local prev_txt = txt
           block.cache.composer:key(ev)
+          local next_txt = block.cache.composer.text or ""
+          if next_txt ~= prev_txt then
+            block.cache.slash_dismissed = false
+            block.cache.slash_sel = 1
+          end
           block:redraw()
           return
         end
@@ -2471,22 +1872,22 @@ function M.register()
           block.cache.composing = true
           block:redraw()
         elseif ch == "+" then
-          block.cache.modal = "add_pane"
-          block.cache.modal_sel = 1
-          block:redraw()
+          open_native_modal(block, "add_pane")
         elseif ch == "m" then
-          open_model_picker(block)
+          open_native_modal(block, "model")
         elseif ch == "$" then
-          block.cache.modal = "figures"
-          block:redraw()
+          open_native_modal(block, "figures")
+        elseif ch == "s" then
+          open_native_modal(block, "search", { mode = "search", title = "Search" })
+        elseif ch == "I" then
+          open_native_modal(block, "inbox", { mode = "inbox", title = "Inbox" })
         elseif ch == "B" then
-          local items = build_subagent_items(block)
-          if #items <= 1 then
+          local data = block.cache.session_data or {}
+          local total = #(data.conversations or {}) + #(data.subagents or {})
+          if total <= 1 then
             set_toast(block, "No subagents in this session yet")
           else
-            block.cache.modal = "subagents"
-            block.cache.modal_sel = 1
-            block:redraw()
+            open_native_modal(block, "subagents")
           end
         elseif ch == "Q" then
           local entries = combined_entries(block, block.cache.session_data)
@@ -2574,22 +1975,12 @@ function M.register()
             navigate_to(block, { mode = "chat", session = block.state.session, conversation = tostring(nxt.conversation), title = block.state.title })
           end
         elseif ch == "y" then
-          block:copy(block.cache.tv.text or "")
+          block:copy(block.cache.transcript:plain_text())
           set_toast(block, "Copied transcript")
-        elseif ch == "G" or k == "end" then
-          block.cache.follow_tail = true
-          block.cache.need_scroll_bottom = true
-          pcall(function() block.cache.tv:scroll(999999) end)
-          block:redraw()
         else
-          if ch == "k" or k == "up" or k == "pageup" or ch == "g" or k == "home"
-            or k == "ctrl+u" or k == "ctrl+b"
-            or (ev and ev.ctrl and (k == "u" or k == "b"))
-          then
-            block.cache.follow_tail = false
+          if block.cache.transcript:handle_key(ev) then
+            block:redraw()
           end
-          block.cache.tv:key(ev)
-          block:redraw()
         end
         return
       end
@@ -2599,16 +1990,20 @@ function M.register()
           block.cache.composing = true
           block:redraw()
         elseif ch == "m" then
-          open_model_picker(block)
+          open_native_modal(block, "model")
+        elseif ch == "s" then
+          open_native_modal(block, "search", { mode = "search", title = "Search" })
+        elseif ch == "I" then
+          open_native_modal(block, "inbox", { mode = "inbox", title = "Inbox" })
         end
         return
       end
 
       if mode == "home" then
         if ch == "1" then navigate_to(block, { mode = "start" })
-        elseif ch == "2" then navigate_to(block, { mode = "inbox" })
+        elseif ch == "2" then open_native_modal(block, "inbox", { mode = "inbox", title = "Inbox" })
         elseif ch == "3" then navigate_to(block, { mode = "settings", workspace = "", title = "Global Settings" })
-        elseif ch == "4" then navigate_to(block, { mode = "search" }) end
+        elseif ch == "4" then open_native_modal(block, "search", { mode = "search", title = "Search" }) end
         return
       end
 

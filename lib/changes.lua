@@ -3,9 +3,15 @@
 -- unified diffs, and review comments (including Send to Pi).
 
 local bridge = require("rex-pi-roam.lib.bridge")
+local transcript = require("rex-pi-roam.lib.transcript")
 local ui = require("rex-pi-roam.lib.ui")
 
 local M = {}
+
+local function set_diff_text(block, text)
+  block.cache.diff_view:set_lines(transcript.build_diff_lines(text), false)
+  block.cache.diff_view:scroll_top()
+end
 
 local function set_toast(block, msg, is_err)
   block.cache.toast = msg
@@ -26,16 +32,16 @@ local function load_selected_patch(block)
   local files = data.files or {}
   local f = files[block.cache.selected or 1]
   if not f then
-    block.cache.tv.text = data.error or "No uncommitted changes."
+    set_diff_text(block, data.error or "No uncommitted changes.")
     block:redraw()
     return
   end
   if f.binary then
-    block.cache.tv.text = "(binary file: " .. tostring(f.path) .. ")"
+    set_diff_text(block, "(binary file: " .. tostring(f.path) .. ")")
     block:redraw()
     return
   end
-  block.cache.tv.text = "Loading diff for " .. tostring(f.path) .. "…"
+  set_diff_text(block, "Loading diff for " .. tostring(f.path) .. "…")
   block:redraw()
   bridge.request("vcs_patch", {
     session = block.state.session,
@@ -45,9 +51,9 @@ local function load_selected_patch(block)
     previous = f.previous,
   }, function(ok, res)
     if ok and res and type(res.text) == "string" then
-      block.cache.tv.text = res.text ~= "" and res.text or "(empty patch)"
+      set_diff_text(block, res.text ~= "" and res.text or "(empty patch)")
     else
-      block.cache.tv.text = "Could not load diff: " .. tostring(res)
+      set_diff_text(block, "Could not load diff: " .. tostring(res))
     end
     block:redraw()
   end)
@@ -72,10 +78,8 @@ function M.register()
       block.state.folder = block.state.folder or (block.options and block.options.folder) or ""
       block.cache.selected = 1
       block.cache.focus = "files" -- "files" or "diff"
-      block.cache.tv = rex.tui.text_view()
-      block.cache.tv.wrap = false
-      block.cache.tv.line_numbers = true
-      block.cache.tv.text = "Loading Git changes…"
+      block.cache.diff_view = transcript.new({ follow_tail = false })
+      set_diff_text(block, "Loading Git changes…")
 
       block:set_title("Changes")
 
@@ -150,7 +154,7 @@ function M.register()
           block.cache.focus = "files"
           block:redraw()
         else
-          block.cache.tv:key(ev)
+          block.cache.diff_view:handle_key(ev)
           block:redraw()
         end
       end
@@ -164,9 +168,9 @@ function M.register()
 
       local top, body = frame:cut_top(2)
       local title_str = "⎇ " .. branch
-      top:row(1):print(2, 1, st.bold(title_str))
+      top:row(1):print(2, 1, st.accent(title_str))
       top:row(1):print(2 + rex.text.width(title_str) + 2, 1, st.dim(tostring(#files) .. " files · " .. tostring(#comments) .. " comments"))
-      top:row(1):print_right(1, st.dim("Focus: " .. (block.cache.focus or "files") .. " "))
+      top:row(1):print_right(1, st.cyan("Focus: " .. (block.cache.focus or "files") .. " "))
       ui.hline(top:row(2), 1, st.divider)
 
       local mid, hints_row = body:cut_bottom(1)
@@ -195,7 +199,7 @@ function M.register()
           columns = { { width = 2 }, { title = "File", width = "auto" }, { title = "Diff", width = 12 } },
           selected = block.cache.selected or 1,
         }
-        diff_body:text_view(block.cache.tv)
+        block.cache.diff_view:draw(diff_body)
       end
 
       if toast_row then toast_row:print(2, 1, (block.cache.toast_err and st.err or st.ok)(block.cache.toast)) end
