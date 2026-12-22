@@ -97,6 +97,12 @@ function M.register_main(block, navigate_fn, actions)
   active_main_id = block.id
 end
 
+function M.set_active_main(block_id)
+  if block_id and main_blocks[block_id] then
+    active_main_id = block_id
+  end
+end
+
 function M.unregister_main(block_id)
   main_blocks[block_id] = nil
   if active_main_id == block_id then
@@ -159,16 +165,44 @@ function M.redraw_rails()
   end
 end
 
+-- Focus a Rex block directly (never wrap yielding rex.call / rex.session.* in pcall).
+function M.focus_block(block_id)
+  if not block_id or block_id == "" then return false end
+  local sess, err = ui.resolve_session(block_id)
+  if not sess then return false, err end
+  local res, ferr = rex.session.focus_block{
+    session_id = sess,
+    block_id = block_id,
+  }
+  return res ~= nil, ferr
+end
+
+function M.focus_main(block_id)
+  local entry = M.get_main(block_id)
+  if not entry or not entry.block then return false end
+  return M.focus_block(entry.block.id)
+end
+
+function M.focus_rail(block_id)
+  local entry = M.get_rail(block_id)
+  if not entry or not entry.block then return false end
+  return M.focus_block(entry.block.id)
+end
+
 -- Schedule a callback on a live non-modal block's event loop (or invoke immediately if none).
-function M.defer_on_workspace(fn)
+-- A short default delay lets a closing floating layer finish restoring prior focus first
+-- so subsequent `hub.navigate` / `hub.focus_block` deterministically wins.
+function M.defer_on_workspace(fn, delay)
+  local wait_s = delay
+  if wait_s == nil then wait_s = 0.04 end
   local entry = M.get_main()
   if entry and entry.block then
-    entry.block:after(0, fn)
+    entry.block:after(wait_s, fn)
     return
   end
   local _, rentry = next(rail_blocks)
   if rentry and rentry.block then
-    rentry.block:after(0, fn)
+    rentry.block:after(wait_s, fn)
     return
   end
   fn()
@@ -188,12 +222,12 @@ function M.close_float(modal_block_id)
   end
 
   if mb then
-    pcall(function() mb:close() end)
+    mb:close()
     return
   end
 
   if fl and fl.session_id and fl.layer_id then
-    pcall(rex.call, "session.close_layer", {
+    rex.call("session.close_layer", {
       session_id = fl.session_id,
       layer_id = fl.layer_id,
     })
@@ -272,15 +306,11 @@ function M.navigate(anchor_block_id, target, opts)
   M.redraw_rails()
 
   if not opts.new_split and active_main_id and main_blocks[active_main_id] then
-    local entry = main_blocks[active_main_id]
+    local target_main_id = active_main_id
+    local entry = main_blocks[target_main_id]
     entry.navigate(target)
     if opts.focus ~= false then
-      pcall(function()
-        local sess = ui.resolve_session(active_main_id)
-        if sess then
-          rex.session.focus_block{ session_id = sess, block_id = active_main_id }
-        end
-      end)
+      M.focus_block(target_main_id)
     end
     return true
   end

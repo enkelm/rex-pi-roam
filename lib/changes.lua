@@ -3,6 +3,7 @@
 -- unified diffs, and review comments (including Send to Pi).
 
 local bridge = require("rex-pi-roam.lib.bridge")
+local hub = require("rex-pi-roam.lib.hub")
 local transcript = require("rex-pi-roam.lib.transcript")
 local ui = require("rex-pi-roam.lib.ui")
 
@@ -77,6 +78,7 @@ function M.register()
       block.state.machine = block.state.machine or (block.options and block.options.machine) or ""
       block.state.folder = block.state.folder or (block.options and block.options.folder) or ""
       block.cache.selected = 1
+      block.cache.focused = true
       block.cache.focus = "files" -- "files" or "diff"
       block.cache.diff_view = transcript.new({ follow_tail = false })
       set_diff_text(block, "Loading Git changes…")
@@ -100,20 +102,38 @@ function M.register()
     close = function(block)
       bridge.unsubscribe("vcs:" .. block.id)
     end,
+    on = {
+      focus = ui.handle_focus,
+    },
+    keys = {
+      ["ctrl+b"] = function() hub.focus_rail() end,
+    },
     key = function(block, ev)
-      local k = ev and ev.key or ""
+      local k, ch = ui.key_match(ev)
+      if k == "ctrl+b" or (ev and ev.ctrl and k == "b") then
+        hub.focus_rail()
+        return
+      end
       local data = block.cache.data or {}
       local files = data.files or {}
 
-      if k == "tab" then
+      if ui.is_esc(ev) then
+        if block.cache.focus == "diff" then
+          block.cache.focus = "files"
+          block:redraw()
+        else
+          block:close()
+        end
+        return
+      elseif k == "tab" then
         block.cache.focus = (block.cache.focus == "files") and "diff" or "files"
         block:redraw()
         return
-      elseif k == "R" then
+      elseif ch == "R" then
         bridge.request("vcs_refresh", { sub = "vcs:" .. block.id })
         set_toast(block, "Refreshing changes…")
         return
-      elseif k == "c" then
+      elseif ch == "c" then
         local f = files[block.cache.selected or 1]
         if not f or not data.location then return end
         local body = block:input{ title = "Add review comment on " .. f.path }
@@ -128,12 +148,12 @@ function M.register()
           end)
         end
         return
-      elseif k == "S" then
+      elseif ch == "S" then
         bridge.request("vcs_send", { session = block.state.session }, function(ok, res)
           set_toast(block, ok and ("Sent " .. tostring(res and res.sent or 0) .. " comment(s) to Pi") or tostring(res), not ok)
         end)
         return
-      elseif k == "q" then
+      elseif ch == "q" then
         block:close()
         return
       end
@@ -161,6 +181,7 @@ function M.register()
     end,
     draw = function(block, frame)
       local st = ui.styles
+      local is_focused = (block.cache.focused ~= false)
       local data = block.cache.data or {}
       local branch = (data.stack and data.stack.branch) or "Changes"
       local files = data.files or {}
@@ -171,7 +192,7 @@ function M.register()
       top:row(1):print(2, 1, st.accent(title_str))
       top:row(1):print(2 + rex.text.width(title_str) + 2, 1, st.dim(tostring(#files) .. " files · " .. tostring(#comments) .. " comments"))
       top:row(1):print_right(1, st.cyan("Focus: " .. (block.cache.focus or "files") .. " "))
-      ui.hline(top:row(2), 1, st.divider)
+      ui.hline(top:row(2), 1, is_focused and st.border_focus or st.divider)
 
       local mid, hints_row = body:cut_bottom(1)
       local toast_row
@@ -194,11 +215,15 @@ function M.register()
           local counts = "+" .. tostring(f.additions or 0) .. " -" .. tostring(f.deletions or 0)
           items[#items + 1] = { stat_st(stat), f.path or "", st.dim(counts) }
         end
-        flist:list{
+        local list_opts = {
           items = items,
           columns = { { width = 2 }, { title = "File", width = "auto" }, { title = "Diff", width = 12 } },
           selected = block.cache.selected or 1,
         }
+        if not is_focused then
+          list_opts.selected_style = st.plain
+        end
+        flist:list(list_opts)
         block.cache.diff_view:draw(diff_body)
       end
 

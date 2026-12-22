@@ -105,6 +105,19 @@ function M.is_esc(ev)
   return k == "esc" or k == "escape"
 end
 
+function M.handle_focus(block, ev)
+  if type(ev) == "table" then
+    if ev.focused ~= nil then
+      block.cache.focused = (ev.focused == true)
+    elseif ev.action == "in" then
+      block.cache.focused = true
+    elseif ev.action == "out" then
+      block.cache.focused = false
+    end
+  end
+  block:redraw()
+end
+
 function M.hline(frame, y, style)
   local w = frame.width
   if w <= 0 then return end

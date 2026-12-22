@@ -536,6 +536,7 @@ function M.register()
       block.state.expanded = block.state.expanded or {}
       block.state.archive_open = block.state.archive_open or false
       block.cache.selected = 1
+      block.cache.focused = true
       block.cache.filtering = false
       block.cache.filter_field = rex.tui.field()
       block.cache.rows = {}
@@ -572,6 +573,7 @@ function M.register()
       bridge.off_status("rail:" .. block.id)
     end,
     on = {
+      focus = ui.handle_focus,
       paste = function(block, ev)
         local txt = type(ev) == "table" and (ev.text or ev.data) or (type(ev) == "string" and ev or "")
         if txt == "" then return end
@@ -636,8 +638,15 @@ function M.register()
         end
       end,
     },
+    keys = {
+      ["ctrl+b"] = function() hub.focus_main() end,
+    },
     key = function(block, ev)
       local k, ch = ui.key_match(ev)
+      if k == "ctrl+b" or (ev and ev.ctrl and k == "b") then
+        hub.focus_main()
+        return
+      end
       if block.cache.filtering then
         if ui.is_esc(ev) then
           block.cache.filtering = false
@@ -659,7 +668,17 @@ function M.register()
 
       local r = (block.cache.rows or {})[block.cache.selected or 1]
 
-      if ch == "j" or k == "down" then
+      if ui.is_esc(ev) then
+        if block.cache.filter_field and block.cache.filter_field.text ~= "" then
+          block.cache.filter_field.text = ""
+          block.cache.selected = 1
+          block:redraw()
+        end
+        return
+      elseif k == "tab" then
+        hub.focus_main()
+        return
+      elseif ch == "j" or k == "down" then
         move_selection(block, 1)
       elseif ch == "k" or k == "up" then
         move_selection(block, -1)
@@ -778,6 +797,7 @@ function M.register()
     end,
     draw = function(block, frame)
       local st = ui.styles
+      local is_focused = (block.cache.focused ~= false)
       local data = block.cache.data or {}
       local instance = data.instance or "default"
       local dot = bridge.status.connected and st.ok("● ") or st.warn("○ ")
@@ -792,7 +812,7 @@ function M.register()
       if me_name ~= "" and frame.width >= 20 then
         r1:print_right(1, st.dim(me_name))
       end
-      ui.hline(top:row(2), 1, st.divider)
+      ui.hline(top:row(2), 1, is_focused and st.border_focus or st.divider)
 
       -- Optional inline quick-filter bar
       if block.cache.filtering or (block.cache.filter_field and block.cache.filter_field.text ~= "") then
@@ -800,7 +820,7 @@ function M.register()
         frow, body = body:cut_top(1)
         frow:print(1, 1, st.accent("/ "))
         local _, fin = frow:cut_left(2)
-        fin:field(block.cache.filter_field, { focused = block.cache.filtering, placeholder = "Filter…" })
+        fin:field(block.cache.filter_field, { focused = block.cache.filtering and is_focused, placeholder = "Filter…" })
       end
 
       -- Footer matching screenshot: divider + [π H  Inbox I  ≡ L  ⚙ S]
@@ -833,7 +853,7 @@ function M.register()
             end_st(r.end_text or ""),
           }
         end
-        block.cache.last_list = mid:list{
+        local list_opts = {
           items = items,
           columns = {
             { width = "auto" },
@@ -841,6 +861,10 @@ function M.register()
           },
           selected = block.cache.selected or 1,
         }
+        if not is_focused then
+          list_opts.selected_style = st.plain
+        end
+        block.cache.last_list = mid:list(list_opts)
       end
 
       if toast_area then

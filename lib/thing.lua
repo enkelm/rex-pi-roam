@@ -370,6 +370,7 @@ function M.register()
       block.state.title = block.state.title or (block.options and block.options.title) or "Thing"
 
       block.cache.selected = 1
+      block.cache.focused = true
       block.cache.switch_rows = {}
       block.cache.tv = rex.tui.text_view()
       block.cache.tv.wrap = true
@@ -389,6 +390,7 @@ function M.register()
       bridge.off_status("th:" .. block.id)
     end,
     on = {
+      focus = ui.handle_focus,
       mouse = function(block, ev)
         if not ev then return end
         local kind = ev.kind or ev.action or ev.type or ""
@@ -402,8 +404,15 @@ function M.register()
         end
       end,
     },
+    keys = {
+      ["ctrl+b"] = function() hub.focus_rail() end,
+    },
     key = function(block, ev)
       local k, ch = ui.key_match(ev)
+      if k == "ctrl+b" or (ev and ev.ctrl and k == "b") then
+        hub.focus_rail()
+        return
+      end
 
       if block.state.request and block.state.request ~= "" then
         if k == "a" then
@@ -477,7 +486,7 @@ function M.register()
         }, function(ok, err)
           set_toast(block, ok and (next_hidden and "Disabled here" or "Enabled here") or ("Failed: " .. tostring(err)), not ok)
         end)
-      elseif ch == "q" then
+      elseif ch == "q" or ui.is_esc(ev) then
         block:close()
       else
         block.cache.tv:key(ev)
@@ -486,6 +495,7 @@ function M.register()
     end,
     draw = function(block, frame)
       local st = ui.styles
+      local is_focused = (block.cache.focused ~= false)
 
       if block.state.request and block.state.request ~= "" then
         local title = (block.cache.request_data and type(block.cache.request_data.title) == "string" and block.cache.request_data.title) or "Inbox Request"
@@ -517,7 +527,7 @@ function M.register()
         { text = title, style = st.title },
       })
       top:row(1):print_right(1, ui.kind_style(kind)(badge .. " · " .. ui.short_kind(kind) .. " "))
-      ui.hline(top:row(2), 1, st.divider)
+      ui.hline(top:row(2), 1, is_focused and st.border_focus or st.divider)
 
       local mid, hints_area = body:cut_bottom(1)
       local toast_area
@@ -544,7 +554,7 @@ function M.register()
           end
           items[#items + 1] = { check, st.bold(r.label), (r.mode == "defaults_model" and st.model_name or r.mode == "defaults_location" and st.location or st.dim)(r.desc) }
         end
-        block.cache.list = mid:list{
+        local list_opts = {
           items = items,
           columns = {
             { title = "State", width = 6 },
@@ -553,6 +563,10 @@ function M.register()
           },
           selected = block.cache.selected or 1,
         }
+        if not is_focused then
+          list_opts.selected_style = st.plain
+        end
+        block.cache.list = mid:list(list_opts)
       else
         mid:text_view(block.cache.tv)
       end

@@ -50,6 +50,12 @@ function M.setup(opts)
         ),
       }
       if not res then error(err or "Could not open Pi Roam workspace.", 0) end
+      if res.block_ids and res.block_ids[2] then
+        rex.session.focus_block{
+          session_id = ctx.session_id,
+          block_id = res.block_ids[2],
+        }
+      end
       return res
     end,
   }

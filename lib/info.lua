@@ -4,6 +4,7 @@
 -- and Tasks (live Durable task tree) for any Pi Roam session.
 
 local bridge = require("rex-pi-roam.lib.bridge")
+local hub = require("rex-pi-roam.lib.hub")
 local ui = require("rex-pi-roam.lib.ui")
 
 local M = {}
@@ -388,6 +389,7 @@ function M.register()
       block.state.session = block.state.session or (block.options and block.options.session) or ""
       block.state.conversation = block.state.conversation or (block.options and block.options.conversation) or "1"
       block.state.tab = block.state.tab or "overview"
+      block.cache.focused = true
       block.cache.tv = rex.tui.text_view()
       block.cache.tv.wrap = true
       block.cache.tv.text = "Loading session info…"
@@ -408,8 +410,18 @@ function M.register()
     close = function(block)
       bridge.unsubscribe("info:" .. block.id)
     end,
+    on = {
+      focus = ui.handle_focus,
+    },
+    keys = {
+      ["ctrl+b"] = function() hub.focus_rail() end,
+    },
     key = function(block, ev)
       local k, ch = ui.key_match(ev)
+      if k == "ctrl+b" or (ev and ev.ctrl and k == "b") then
+        hub.focus_rail()
+        return
+      end
       local num = tonumber(ch)
       if num and num >= 1 and num <= #TABS then
         block.state.tab = TABS[num] or "overview"
@@ -434,6 +446,7 @@ function M.register()
     end,
     draw = function(block, frame)
       local st = ui.styles
+      local is_focused = (block.cache.focused ~= false)
       local top, body = frame:cut_top(2)
       local spans = {}
       for i, t in ipairs(TABS) do
@@ -445,7 +458,7 @@ function M.register()
         }
       end
       ui.print_spans(top:row(1), 2, 1, spans, frame.width - 1)
-      ui.hline(top:row(2), 1, st.divider)
+      ui.hline(top:row(2), 1, is_focused and st.border_focus or st.divider)
 
       local mid, hints_row = body:cut_bottom(1)
       mid:text_view(block.cache.tv)
