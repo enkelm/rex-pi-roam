@@ -377,7 +377,9 @@ local function activate_row(block, new_split)
         set_toast(block, "Restore failed: " .. tostring(err), true)
       else
         set_toast(block, "Restored " .. r.name)
-        hub.navigate(block.id, { mode = "chat", session = r.workspace, title = r.name })
+        block:after(0, function()
+          hub.navigate(block.id, { mode = "chat", session = r.workspace, title = r.name })
+        end)
       end
     end)
     return
@@ -411,7 +413,7 @@ local function move_selection(block, delta)
 end
 
 local function prompt_new_project(block)
-  local name = block:input{ title = "New Project name", placeholder = "my-project" }
+  local name = block:input{ title = "New Project name" }
   if not name or name == "" then return end
   local folder = block:input{
     title = "Project folder path",
@@ -442,7 +444,7 @@ local function prompt_new_thing(block)
     kind = "pi.prompt.instructions"
     input = { text = "" }
   end
-  local name = block:input{ title = "Thing name", placeholder = "Untitled" }
+  local name = block:input{ title = "Thing name" }
   if not name or name == "" then return end
 
   local rows = block.cache.rows or {}
@@ -457,7 +459,9 @@ local function prompt_new_thing(block)
     else
       set_toast(block, "Created " .. name)
       if type(res) == "table" and res.thing then
-        hub.navigate(block.id, { mode = "thing", workspace = ws, thing = res.thing, kind = kind, title = name })
+        block:after(0, function()
+          hub.navigate(block.id, { mode = "thing", workspace = ws, thing = res.thing, kind = kind, title = name })
+        end)
       end
     end
   end)
@@ -632,14 +636,14 @@ function M.register()
             set_toast(block, "Fixed thing (use H to disable here)", true)
             return
           end
-          local c = block:input{ title = "Type yes to delete " .. r.name, placeholder = "yes" }
+          local c = block:input{ title = "Type yes to delete " .. r.name }
           if c == "yes" then
             bridge.request("remove_thing", { workspace = r.workspace, thing = r.thing }, function(ok, err)
               set_toast(block, ok and "Deleted" or tostring(err), not ok)
             end)
           end
         elseif r and (r.kind == "archived" or r.kind == "session" or r.kind == "project") then
-          local c = block:input{ title = "Type yes to permanently delete " .. r.name, placeholder = "yes" }
+          local c = block:input{ title = "Type yes to permanently delete " .. r.name }
           if c == "yes" then
             bridge.request("remove_workspace", { parent = r.parent or "", workspace = r.session or r.workspace }, function(ok, err)
               set_toast(block, ok and "Deleted" or tostring(err), not ok)

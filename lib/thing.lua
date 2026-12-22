@@ -246,7 +246,6 @@ local function edit_text_thing(block, append_mode)
     local cur = (data.content and data.content.markdown) or ""
     local text = block:input{
       title = append_mode and "Append line to Markdown document" or "Replace Markdown document text",
-      placeholder = "Markdown text…",
       value = append_mode and "" or cur,
     }
     if text == nil then return end
@@ -258,7 +257,6 @@ local function edit_text_thing(block, append_mode)
     local cur = (data.content and data.content.state and data.content.state.text) or ""
     local text = block:input{
       title = append_mode and "Append to Instructions" or "Set Instructions",
-      placeholder = "Instructions text…",
       value = append_mode and "" or cur,
     }
     if text == nil then return end
@@ -326,7 +324,7 @@ function M.register()
         elseif k == "x" then
           answer_request(block, false)
         elseif k == "r" then
-          local txt = block:input{ title = "Reply to request", placeholder = "Answer…" }
+          local txt = block:input{ title = "Reply to request" }
           if txt ~= nil then answer_request(block, txt) end
         elseif k == "q" then
           block:close()

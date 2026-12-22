@@ -402,7 +402,7 @@ local function execute_add_pane(block, item)
     }, { direction = "horizontal", side = "after", ratio = 0.55 })
     if err then set_toast(block, tostring(err), true) end
   elseif item.id == "new_doc" then
-    local name = block:input{ title = "New Markdown Document name", placeholder = "Notes" }
+    local name = block:input{ title = "New Markdown Document name" }
     if not name or name == "" then return end
     bridge.request("make_thing", {
       workspace = block.state.session,
@@ -412,13 +412,15 @@ local function execute_add_pane(block, item)
     }, function(ok, res)
       if not ok then set_toast(block, tostring(res), true)
       elseif type(res) == "table" and res.thing then
-        ui.open_split(block.id, "com.enkelm.piroam.main", name, {
-          mode = "thing",
-          workspace = block.state.session,
-          thing = res.thing,
-          kind = "pi.markdown-documents.document",
-          title = name,
-        }, { direction = "horizontal", side = "after", ratio = 0.55 })
+        block:after(0, function()
+          ui.open_split(block.id, "com.enkelm.piroam.main", name, {
+            mode = "thing",
+            workspace = block.state.session,
+            thing = res.thing,
+            kind = "pi.markdown-documents.document",
+            title = name,
+          }, { direction = "horizontal", side = "after", ratio = 0.55 })
+        end)
       end
     end)
   elseif item.id == "open_thing" and item.thing then

@@ -186,6 +186,7 @@ local function run_supervisor()
 
     local h, err = rex.exec.start({ node_bin, bridge_js }, {
       stdin = true,
+      timeout = 31536000, -- 1 year (overrides Rex's 30s default exec timeout)
       stdout = function(chunk)
         stdout_buf = stdout_buf .. chunk
         while true do
