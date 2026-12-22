@@ -541,6 +541,16 @@ local function prompt_new_thing(block)
   end)
 end
 
+local function cycle_things_mode(block)
+  local cur = block.state.things_mode or "none"
+  local next_idx = 1
+  for i, m in ipairs(THINGS_MODES) do
+    if m == cur then next_idx = (i % #THINGS_MODES) + 1 break end
+  end
+  block.state.things_mode = THINGS_MODES[next_idx]
+  set_toast(block, "Things layer: " .. block.state.things_mode)
+end
+
 function M.register()
   rex.block_type{
     name = "com.enkelm.piroam.rail",
@@ -583,6 +593,13 @@ function M.register()
             block:redraw()
           end
         end,
+        prompt_new_project = function() prompt_new_project(block) end,
+        prompt_new_thing = function() prompt_new_thing(block) end,
+        cycle_things_mode = function() cycle_things_mode(block) end,
+        reconnect = function()
+          bridge.restart()
+          set_toast(block, "Reconnecting…")
+        end,
       })
 
       bridge.on_status("rail:" .. block.id, function()
@@ -616,12 +633,36 @@ function M.register()
       end,
       mouse = function(block, ev)
         if not ev then return end
-        local kind = ev.kind or ev.action or ev.type or ""
-        local btn = ev.button
-        if kind ~= "press" or (btn ~= nil and btn ~= "left") then return end
-
         local x = tonumber(ev.x) or 0
         local y = tonumber(ev.y) or 0
+
+        if ui.is_right_click(ev) then
+          local rel_y = y / math.max(1, block.cache.frame_h or 30)
+          if block.cache.last_list then
+            local ok, idx = pcall(function() return block.cache.last_list:at(x, y) end)
+            if ok and type(idx) == "number" and idx >= 1 then
+              local r = (block.cache.rows or {})[idx]
+              if r and (r.kind == "session" or r.kind == "project" or r.kind == "thing" or r.kind == "archived") then
+                block.cache.selected = idx
+                block:redraw()
+                hub.open_float(block.id, {
+                  kind = "rail_menu",
+                  label = "⋯ " .. tostring(r.name or "Actions"),
+                  extra = { row = r },
+                }, ui.context_menu_bounds("rail", rel_y, 0.36, 0.46))
+                return
+              end
+            end
+          end
+          hub.open_float(block.id, {
+            kind = "rail_menu",
+            label = "⋯ Pi Roam",
+            extra = { rail_global = true },
+          }, ui.context_menu_bounds("rail", rel_y, 0.36, 0.46))
+          return
+        end
+
+        if not ui.is_left_click(ev) then return end
 
         -- Footer icon clicks (Home, Inbox, Things toggle, Settings)
         if block.cache.frame_h and y == block.cache.frame_h then
@@ -632,13 +673,7 @@ function M.register()
               elseif hit.id == "inbox" then
                 open_float_or_nav(block, "inbox", { mode = "inbox", title = "Inbox" })
               elseif hit.id == "things" then
-                local cur = block.state.things_mode or "none"
-                local next_idx = 1
-                for i, m in ipairs(THINGS_MODES) do
-                  if m == cur then next_idx = (i % #THINGS_MODES) + 1 break end
-                end
-                block.state.things_mode = THINGS_MODES[next_idx]
-                set_toast(block, "Things layer: " .. block.state.things_mode)
+                cycle_things_mode(block)
               elseif hit.id == "settings" then
                 local r = (block.cache.rows or {})[block.cache.selected or 1]
                 local ws, name = "", "Global"
@@ -797,13 +832,7 @@ function M.register()
           extra = { row = r },
         }, modal.BOUNDS.rail_menu)
       elseif ch == "L" then
-        local cur = block.state.things_mode or "none"
-        local next_idx = 1
-        for i, m in ipairs(THINGS_MODES) do
-          if m == cur then next_idx = (i % #THINGS_MODES) + 1 break end
-        end
-        block.state.things_mode = THINGS_MODES[next_idx]
-        set_toast(block, "Things layer: " .. block.state.things_mode)
+        cycle_things_mode(block)
       elseif ch == "p" and r and r.kind == "session" then
         local next_pin = not r.pinned
         bridge.request("pin_session", { session = r.session, pinned = next_pin }, function(ok, err)

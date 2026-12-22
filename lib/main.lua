@@ -2141,6 +2141,29 @@ function M.register()
           block:redraw()
         end,
         execute_add_pane = function(item) execute_add_pane(block, item) end,
+        open_modal = function(kind, fallback_target, extra, custom_label)
+          open_native_modal(block, kind, fallback_target, extra, custom_label)
+        end,
+        open_terminal = function() open_or_attach_terminal(block) end,
+        open_compose_nvim = function() open_compose_in_nvim(block) end,
+        toggle_chat_mode = function() toggle_chat_mode(block) end,
+        open_quick_look = function(path)
+          if not path or path == "" then return end
+          local base = path:match("([^/]+)$") or path
+          local _, ferr = ui.open_split(block.id, "com.superlogical.viewer.file", base, {
+            path = path,
+          }, { direction = "horizontal", side = "after", ratio = 0.55 })
+          if ferr then set_toast(block, tostring(ferr), true) end
+        end,
+        open_text_popup = function(title, body)
+          open_native_modal(block, "text_popup", nil, {
+            title = title or "Summary",
+            body = body or "",
+          }, title or "Summary")
+        end,
+        open_steps = function(step_idx)
+          open_native_modal(block, "steps", nil, step_idx and { initial_sel = step_idx } or nil)
+        end,
         switch_conversation = function(conv_key, name, open_split)
           if open_split then
             ui.open_split(block.id, "com.enkelm.piroam.main", name or "Subagent", {
@@ -2224,7 +2247,34 @@ function M.register()
           return
         end
 
-        if kind ~= "press" or (btn ~= nil and btn ~= "left") then return end
+        if ui.is_right_click(ev) then
+          local x = tonumber(ev.x) or 0
+          local y = tonumber(ev.y) or 0
+          local rel_x = x / math.max(1, block.cache.frame_w or 80)
+          local rel_y = y / math.max(1, block.cache.frame_h or 30)
+          if mode == "chat" then
+            local hit = block.cache.hit or {}
+            local thit = nil
+            if in_rect(x, y, hit.transcript_area) and block.cache.transcript then
+              local rel_ty = y - hit.transcript_area.y1 + 1
+              thit = block.cache.transcript:hit_at(rel_ty)
+            end
+            hub.open_float(block.id, {
+              kind = "context_menu",
+              label = "⋯ Chat",
+              extra = { mode = "chat", transcript_hit = thit },
+            }, ui.context_menu_bounds("main", rel_y, 0.36, 0.50, rel_x))
+          elseif mode == "start" then
+            hub.open_float(block.id, {
+              kind = "context_menu",
+              label = "⋯ New Session",
+              extra = { mode = "start" },
+            }, ui.context_menu_bounds("main", rel_y, 0.36, 0.44, rel_x))
+          end
+          return
+        end
+
+        if not ui.is_left_click(ev) then return end
 
         local x = tonumber(ev.x) or 0
         local y = tonumber(ev.y) or 0
@@ -2686,6 +2736,8 @@ function M.register()
       screens.key(block, ev, k, ch, mode)
     end,
     draw = function(block, frame)
+      block.cache.frame_w = frame.width
+      block.cache.frame_h = frame.height
       local mode = block.state.mode or "start"
       if mode == "chat" then
         draw_chat(block, frame)

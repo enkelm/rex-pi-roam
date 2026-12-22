@@ -105,6 +105,47 @@ function M.is_esc(ev)
   return k == "esc" or k == "escape"
 end
 
+function M.is_left_click(ev)
+  if type(ev) ~= "table" then return false end
+  local kind = ev.kind or ev.action or ev.type or ""
+  if kind ~= "press" then return false end
+  local btn = ev.button
+  return btn == nil or btn == "left" or btn == 0 or btn == 1
+end
+
+function M.is_right_click(ev)
+  if type(ev) ~= "table" then return false end
+  local kind = ev.kind or ev.action or ev.type or ""
+  if kind ~= "press" then return false end
+  local btn = ev.button
+  return btn == "right" or btn == "secondary" or btn == 2 or btn == 3
+end
+
+local function clamp_num(v, lo, hi)
+  if v < lo then return lo end
+  if v > hi then return hi end
+  return v
+end
+
+-- Compute clamped normalized floating layer bounds { x, y, w, h } in [0.04, 0.96]
+-- anchored near a right-click position in Rail or Main.
+function M.context_menu_bounds(anchor_side, rel_y_frac, w, h, rel_x_frac)
+  local is_rail = (anchor_side == "rail")
+  local bw = clamp_num(tonumber(w) or 0.34, 0.20, 0.88)
+  local bh = clamp_num(tonumber(h) or (is_rail and 0.44 or 0.48), 0.16, 0.88)
+  local ry = clamp_num(tonumber(rel_y_frac) or 0.25, 0.0, 1.0)
+  local rx = clamp_num(tonumber(rel_x_frac) or 0.30, 0.0, 1.0)
+
+  local x
+  if is_rail then
+    x = clamp_num(0.25, 0.04, math.max(0.04, 0.95 - bw))
+  else
+    x = clamp_num(0.25 + rx * 0.72, 0.04, math.max(0.04, 0.95 - bw))
+  end
+  local y = clamp_num(ry, 0.04, math.max(0.04, 0.92 - bh))
+  return { x = x, y = y, w = bw, h = bh }
+end
+
 function M.handle_focus(block, ev)
   if type(ev) == "table" then
     if ev.focused ~= nil then

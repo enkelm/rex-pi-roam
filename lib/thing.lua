@@ -444,9 +444,91 @@ function M.register()
       focus = ui.handle_focus,
       mouse = function(block, ev)
         if not ev then return end
-        local kind = ev.kind or ev.action or ev.type or ""
-        if kind ~= "press" or (ev.button ~= nil and ev.button ~= "left") then return end
         local x, y = tonumber(ev.x) or 0, tonumber(ev.y) or 0
+
+        if ui.is_right_click(ev) then
+          local rel_x = x / math.max(1, block.cache.frame_w or 80)
+          local rel_y = y / math.max(1, block.cache.frame_h or 30)
+          local data = block.cache.data or {}
+          local tkind = data.kind or block.state.kind or ""
+          local ws = (data.row and data.row.from and data.row.from ~= "" and data.row.from) or block.state.workspace or ""
+          local ttl = (data.row and data.row.name) or block.state.title or "Thing"
+          local is_web = ui.is_web_thing_kind(tkind)
+          local is_doc_or_instr = (tkind == "pi.markdown-documents.document" or tkind == "pi.prompt.instructions")
+          local is_html_widget = (tkind == "pi.html-widgets.widget")
+          local has_rex_widget = (tkind == "pi.markdown-documents.document" and type(data.content and data.content.rexWidget) == "table")
+          local can_edit_nvim = is_doc_or_instr or is_html_widget
+
+          hub.open_float(block.id, {
+            kind = "context_menu",
+            label = "⋯ " .. tostring(ttl),
+            extra = {
+              mode = "thing",
+              block_id = block.id,
+              workspace = ws,
+              thing = block.state.thing,
+              title = ttl,
+              kind = tkind,
+              has_rex_widget = has_rex_widget,
+              is_web = is_web,
+              can_edit_nvim = can_edit_nvim,
+              source_block = block,
+              actions = {
+                open_rex_widget = function()
+                  local rw = data.content and data.content.rexWidget
+                  local wtitle = (type(rw) == "table" and rw.title) or ttl
+                  local active_sess = (hub.active_target and hub.active_target.session) or ws
+                  local conv = tostring((hub.active_target and hub.active_target.conversation) or "1")
+                  local _, werr = ui.open_split(block.id, "com.enkelm.piroam.widget", wtitle, {
+                    workspace = ws,
+                    thing = block.state.thing,
+                    title = wtitle,
+                    session = active_sess,
+                    conversation = conv,
+                  }, { direction = "horizontal", side = "after", ratio = 0.55 })
+                  if werr then set_toast(block, tostring(werr), true) end
+                end,
+                open_browser = function()
+                  ui.open_pi_url_in_browser(block.id, { workspace = ws, thing = block.state.thing }, {
+                    block = block,
+                    label = ttl,
+                    on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+                  })
+                end,
+                open_external = function()
+                  ui.open_pi_url_in_browser(block.id, { workspace = ws, thing = block.state.thing }, {
+                    block = block,
+                    external = true,
+                    label = ttl,
+                    on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+                  })
+                end,
+                edit_nvim = function()
+                  local cur
+                  if is_html_widget then
+                    cur = (data.content and data.content.html) or ""
+                  elseif tkind == "pi.markdown-documents.document" then
+                    cur = (data.content and data.content.markdown) or ""
+                  else
+                    cur = (data.content and data.content.state and data.content.state.text) or ""
+                  end
+                  ui.open_nvim_editor(block, {
+                    thing = block.state.thing,
+                    kind = tkind,
+                    workspace = ws,
+                    content = cur,
+                    title = ttl,
+                    on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+                  })
+                end,
+                close = function() block:close() end,
+              },
+            },
+          }, ui.context_menu_bounds("main", rel_y, 0.36, 0.40, rel_x))
+          return
+        end
+
+        if not ui.is_left_click(ev) then return end
         for _, bh in ipairs(block.cache.banner_hits or {}) do
           if y == bh.y and x >= bh.x1 and x <= bh.x2 then
             local data = block.cache.data or {}
@@ -653,6 +735,8 @@ function M.register()
       end
     end,
     draw = function(block, frame)
+      block.cache.frame_w = frame.width
+      block.cache.frame_h = frame.height
       local st = ui.styles
       local is_focused = (block.cache.focused ~= false)
 

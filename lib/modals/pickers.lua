@@ -1,5 +1,5 @@
 -- Picker modals for `com.enkelm.piroam.modal`:
---   model | location | project | add_pane | rail_menu
+--   model | location | project | add_pane | rail_menu | context_menu
 
 local bridge = require("rex-pi-roam.lib.bridge")
 local hub = require("rex-pi-roam.lib.hub")
@@ -71,7 +71,7 @@ local function build_rail_menu_actions(row)
     out[#out + 1] = { id = "delete",        icon = "✕", icon_st = st.err_bold,   label = "Delete…",                  desc = "Permanently remove session" }
   elseif row.kind == "project" then
     out[#out + 1] = { id = "toggle_exp", icon = row.expanded and "▾" or "▸", icon_st = st.project, label = row.expanded and "Collapse Project" or "Expand Project", desc = "Toggle children in Rail" }
-    out[#out + 1] = { id = "new_sess",   icon = "+", icon_st = st.new_action, label = "New Session here",   desc = "Start a session in this project" }
+    out[#out + 1] = { id = "new_sess",   icon = "+", icon_st = st.new_action, label = "New Session in Project", desc = "Start a session in this project" }
     out[#out + 1] = { id = "settings",   icon = "⚙", icon_st = st.thing,      label = "Project Settings",   desc = "Inspect project Things" }
     out[#out + 1] = { id = "rename",     icon = "✎", icon_st = st.plain,      label = "Rename…",            desc = "Change project name" }
     out[#out + 1] = { id = "move",       icon = "↪", icon_st = st.project,    label = "Move to project…",   desc = "Move under Root or another Project" }
@@ -98,6 +98,83 @@ local function build_rail_menu_actions(row)
     out[#out + 1] = { id = "delete",     icon = "✕", icon_st = st.err_bold,   label = "Delete permanently…", desc = "Cannot be undone" }
   end
   return out
+end
+
+local function build_rail_global_actions()
+  local st = ui.styles
+  return {
+    { id = "new_session",     icon = "+", icon_st = st.new_action,    label = "+ New Session",      desc = "Start a new session" },
+    { id = "new_project",     icon = "▸", icon_st = st.project,       label = "New Project",        desc = "Create project workspace" },
+    { id = "new_thing",       icon = "≡", icon_st = st.thing,         label = "New Thing",          desc = "Create doc or instructions" },
+    { id = "search",          icon = "⌕", icon_st = st.search_action, label = "Search Pi Roam",     desc = "Search workspace" },
+    { id = "inbox",           icon = "▲", icon_st = st.warn_bold,     label = "Inbox",              desc = "Requests & notifications" },
+    { id = "cycle_things",    icon = "≡", icon_st = st.cyan,          label = "Cycle Things Layer", desc = "Toggle off / doc / all" },
+    { id = "plugins",         icon = "❖", icon_st = st.accent,        label = "Plugins",            desc = "Manage plugins" },
+    { id = "global_settings", icon = "⚙", icon_st = st.dim,           label = "Global Settings",    desc = "Global Things & defaults" },
+    { id = "reconnect",       icon = "↻", icon_st = st.ok,            label = "Reconnect Bridge",   desc = "Restart bridge connection" },
+  }
+end
+
+local function build_context_menu_items(extra)
+  local st = ui.styles
+  extra = extra or {}
+  local mode = extra.mode or "chat"
+  local items = {}
+
+  if mode == "chat" then
+    local thit = extra.transcript_hit
+    if type(thit) == "table" then
+      if thit.kind == "steps" then
+        items[#items + 1] = { id = "inspect_step", icon = "⚙", icon_st = st.accent, label = "Inspect Tool Step", desc = "Open step in inspector" }
+      elseif thit.kind == "compaction" then
+        items[#items + 1] = { id = "view_compaction", icon = "▤", icon_st = st.accent, label = "View Compaction Summary", desc = "Read full summary" }
+      elseif thit.kind == "file" and thit.path then
+        items[#items + 1] = { id = "quick_look_file", icon = "◈", icon_st = st.accent, label = "Quick Look File", desc = ui.short_path(thit.path) }
+      end
+    end
+    items[#items + 1] = { id = "add_pane",     icon = "+", icon_st = st.plus_action, label = "+ Add Pane (^N)",            desc = "Files, terminal, git, widgets" }
+    items[#items + 1] = { id = "model",        icon = "◈", icon_st = st.model_name,  label = "Choose Model (^P)",          desc = "Switch model & thinking" }
+    items[#items + 1] = { id = "location",     icon = "⌖", icon_st = st.location,    label = "Working Folder (^W)",        desc = "Change folder or machine" }
+    items[#items + 1] = { id = "steps",        icon = "≡", icon_st = st.cyan,        label = "Steps Inspector",            desc = "Inspect tool calls" }
+    items[#items + 1] = { id = "info",         icon = "i", icon_st = st.thing,       label = "Session Info",               desc = "Overview, trace & usage" }
+    items[#items + 1] = { id = "changes",      icon = "±", icon_st = st.warn_bold,   label = "Git Changes",                desc = "VCS diffs & review" }
+    items[#items + 1] = { id = "terminal",     icon = ">", icon_st = st.ok_bold,     label = "Open Terminal (^T)",         desc = "Attach or open PTY" }
+    items[#items + 1] = { id = "files",        icon = "⊞", icon_st = st.cyan,        label = "Open Files",                 desc = "Native Rex File Browser" }
+    items[#items + 1] = { id = "share",        icon = "◎", icon_st = st.link,        label = "Share & Presence",           desc = "Share link & presence" }
+    items[#items + 1] = { id = "compose_nvim", icon = "✎", icon_st = st.plain,       label = "Edit Prompt in Neovim (^E)", desc = "Compose multiline prompt" }
+    items[#items + 1] = { id = "toggle_mode",  icon = "⇄", icon_st = st.model_think, label = "Toggle Chat Mode (^G)",      desc = "Switch Pi / People mode" }
+    items[#items + 1] = { id = "focus_rail",   icon = "◂", icon_st = st.dim,         label = "Jump to Sidebar (^B)",       desc = "Focus Left Rail" }
+  elseif mode == "start" then
+    items[#items + 1] = { id = "project",      icon = "▸", icon_st = st.project,       label = "Choose Project (^K)",        desc = "Select target project" }
+    items[#items + 1] = { id = "model",        icon = "◈", icon_st = st.model_name,    label = "Choose Model (^P)",          desc = "Select model & thinking" }
+    items[#items + 1] = { id = "location",     icon = "⌖", icon_st = st.location,      label = "Working Folder (^W)",        desc = "Choose folder or machine" }
+    items[#items + 1] = { id = "compose_nvim", icon = "✎", icon_st = st.plain,         label = "Edit Prompt in Neovim (^E)", desc = "Compose multiline prompt" }
+    items[#items + 1] = { id = "search",       icon = "⌕", icon_st = st.search_action, label = "Search Pi Roam",             desc = "Search workspace" }
+    items[#items + 1] = { id = "home",         icon = "π", icon_st = st.pi_brand,      label = "Home",                       desc = "Open Pi Roam Home" }
+    items[#items + 1] = { id = "focus_rail",   icon = "◂", icon_st = st.dim,           label = "Jump to Sidebar (^B)",       desc = "Focus Left Rail" }
+  elseif mode == "widget" then
+    items[#items + 1] = { id = "widget_send",  icon = "▸", icon_st = st.send_ok, label = "Send Values to Pi (S)", desc = "Flush & notify Pi" }
+    items[#items + 1] = { id = "widget_nvim",  icon = "✎", icon_st = st.cyan,    label = "Edit in Neovim (E)",    desc = "Edit widget markdown" }
+    items[#items + 1] = { id = "widget_raw",   icon = "≡", icon_st = st.thing,   label = "Open Raw Thing (M)",    desc = "Inspect raw document" }
+    items[#items + 1] = { id = "focus_rail",   icon = "◂", icon_st = st.dim,     label = "Jump to Sidebar (^B)",  desc = "Focus Left Rail" }
+    items[#items + 1] = { id = "close_split",  icon = "✕", icon_st = st.err,     label = "Close Split (q)",       desc = "Close this pane" }
+  elseif mode == "thing" then
+    local browser_lbl = ui.browser_label()
+    if extra.has_rex_widget then
+      items[#items + 1] = { id = "thing_rex_widget", icon = "⊞", icon_st = st.ok_bold, label = "Open as TUI Widget (W)", desc = "Interactive Rex TUI split" }
+    end
+    if extra.is_web then
+      items[#items + 1] = { id = "thing_browser",  icon = "◎", icon_st = st.accent, label = "Open in Embedded Browser (B)", desc = browser_lbl .. " split" }
+      items[#items + 1] = { id = "thing_external", icon = "↗", icon_st = st.link,   label = "Open in External Browser (O)", desc = "Open via rex open" }
+    end
+    if extra.can_edit_nvim then
+      items[#items + 1] = { id = "thing_nvim", icon = "✎", icon_st = st.cyan, label = "Edit in Neovim (E)", desc = "Edit with auto-sync" }
+    end
+    items[#items + 1] = { id = "focus_rail",  icon = "◂", icon_st = st.dim, label = "Jump to Sidebar (^B)", desc = "Focus Left Rail" }
+    items[#items + 1] = { id = "close_split", icon = "✕", icon_st = st.err, label = "Close Split (q)",      desc = "Close this pane" }
+  end
+
+  return items
 end
 
 local function build_move_destinations(row)
@@ -1104,12 +1181,60 @@ function M.new(ctx)
   }
 
   -- 4. Rail ⋯ action menu ---------------------------------------------------
+  local function rail_menu_items(block)
+    local extra = block.cache.extra or {}
+    if extra.rail_global then
+      return build_rail_global_actions()
+    end
+    return build_rail_menu_actions(extra.row)
+  end
+
   local function execute_rail_menu_action(block, action)
     if not action then return end
     local extra = block.cache.extra or {}
+    local anchor = block.cache.source_block_id or block.id
+
+    if extra.rail_global then
+      local id = action.id
+      close_self(block)
+      hub.defer_on_workspace(function()
+        local r = hub.get_rail(anchor)
+        if id == "new_session" then
+          hub.navigate(anchor, { mode = "start", title = "New Session" })
+        elseif id == "new_project" then
+          if r and r.actions and r.actions.prompt_new_project then
+            r.actions.prompt_new_project()
+          end
+        elseif id == "new_thing" then
+          if r and r.actions and r.actions.prompt_new_thing then
+            r.actions.prompt_new_thing()
+          end
+        elseif id == "search" then
+          ctx.open_modal(anchor, "search", nil, nil, { mode = "search", title = "Search" })
+        elseif id == "inbox" then
+          ctx.open_modal(anchor, "inbox", nil, nil, { mode = "inbox", title = "Inbox" })
+        elseif id == "cycle_things" then
+          if r and r.actions and r.actions.cycle_things_mode then
+            r.actions.cycle_things_mode()
+          end
+        elseif id == "plugins" then
+          ctx.open_modal(anchor, "plugins")
+        elseif id == "global_settings" then
+          hub.navigate(anchor, { mode = "settings", workspace = "", title = "Global Settings" })
+        elseif id == "reconnect" then
+          if r and r.actions and r.actions.reconnect then
+            r.actions.reconnect()
+          else
+            bridge.restart()
+            toast_workspace(block, "Reconnecting…")
+          end
+        end
+      end, nil, anchor)
+      return
+    end
+
     local row = extra.row
     if not row then return end
-    local anchor = block.cache.source_block_id or block.id
 
     if block.cache.move_mode then
       local dest = action
@@ -1254,7 +1379,7 @@ function M.new(ctx)
           r.actions.toggle_project(row.workspace)
         end
       end
-    end)
+    end, nil, anchor)
   end
 
   local rail_menu = {
@@ -1268,7 +1393,7 @@ function M.new(ctx)
       return false
     end,
     move = function(block, delta)
-      local items = block.cache.move_mode and (block.cache.move_dests or {}) or build_rail_menu_actions(block.cache.extra and block.cache.extra.row)
+      local items = block.cache.move_mode and (block.cache.move_dests or {}) or rail_menu_items(block)
       if #items > 0 then
         block.cache.sel = math.max(1, math.min(#items, (block.cache.sel or 1) + delta))
         block:redraw()
@@ -1278,7 +1403,7 @@ function M.new(ctx)
       execute_rail_menu_action(block, it)
     end,
     key = function(block, _, k, ch)
-      local items = block.cache.move_mode and (block.cache.move_dests or {}) or build_rail_menu_actions(block.cache.extra and block.cache.extra.row)
+      local items = block.cache.move_mode and (block.cache.move_dests or {}) or rail_menu_items(block)
       if ch == "j" or k == "down" then
         if #items > 0 then
           block.cache.sel = math.max(1, math.min(#items, (block.cache.sel or 1) + 1))
@@ -1302,6 +1427,9 @@ function M.new(ctx)
       if block.cache.move_mode then
         top:row(1):print(2, 1, st.project("↪ Move " .. tostring(row.name or "item") .. " to…"))
         top:row(1):print_right(1, st.dim("Esc back "))
+      elseif extra.rail_global then
+        top:row(1):print(2, 1, st.pi_brand("π Pi Roam"))
+        top:row(1):print_right(1, st.dim("rail "))
       else
         top:row(1):print(2, 1, st.accent("⋯ " .. tostring(row.name or "Actions")))
         top:row(1):print_right(1, st.dim(tostring(row.kind or "") .. " "))
@@ -1334,26 +1462,37 @@ function M.new(ctx)
           selected = block.cache.sel or 1,
         }
       else
-        local actions = build_rail_menu_actions(row)
+        local actions = rail_menu_items(block)
         block.cache.items = actions
         if (block.cache.sel or 1) > #actions then block.cache.sel = math.max(1, #actions) end
         if #actions == 0 then
           mid:print(2, 2, st.dim("No actions available for this item."))
           block.cache.list = nil
         else
+          local show_desc = (mid.width >= 48)
           local litems = {}
           for _, a in ipairs(actions) do
-            litems[#litems + 1] = {
-              (a.icon_st or st.plain)(" " .. (a.icon or "·")),
-              st.bold(a.label),
-              st.dim(a.desc or ""),
-            }
+            if show_desc then
+              litems[#litems + 1] = {
+                (a.icon_st or st.plain)(" " .. (a.icon or "·")),
+                st.bold(a.label),
+                st.dim(a.desc or ""),
+              }
+            else
+              litems[#litems + 1] = {
+                (a.icon_st or st.plain)(" " .. (a.icon or "·")),
+                st.bold(a.label),
+              }
+            end
           end
           block.cache.list = mid:list{
             items = litems,
-            columns = {
+            columns = show_desc and {
               { width = 3 },
               { width = 26 },
+              { width = "auto" },
+            } or {
+              { width = 3 },
               { width = "auto" },
             },
             selected = block.cache.sel or 1,
@@ -1370,12 +1509,196 @@ function M.new(ctx)
     end,
   }
 
+  -- 5. Context Menu (Chat, Start, Widget, Thing right-click) ----------------
+  local function defer_context_action(extra, anchor, fn)
+    if extra and extra.source_block and type(extra.source_block.after) == "function" then
+      extra.source_block:after(0.04, fn)
+      return
+    end
+    hub.defer_on_workspace(fn, nil, anchor)
+  end
+
+  local function execute_context_menu_action(block, item)
+    if not item then return end
+    local extra = block.cache.extra or {}
+    local anchor = block.cache.source_block_id or block.id
+    local id = item.id
+    local thit = extra.transcript_hit
+    local cb_actions = extra.actions or {}
+
+    close_self(block)
+    defer_context_action(extra, anchor, function()
+      local main_entry = hub.get_main(anchor)
+      local ma = main_entry and main_entry.actions or {}
+
+      if id == "inspect_step" and thit then
+        if ma.open_steps then ma.open_steps(thit.step_idx) end
+      elseif id == "view_compaction" and thit then
+        if ma.open_text_popup then
+          ma.open_text_popup("Context Compaction Summary", thit.text or "")
+        end
+      elseif id == "quick_look_file" and thit and thit.path then
+        if ma.open_quick_look then ma.open_quick_look(thit.path) end
+      elseif id == "add_pane" then
+        if ma.open_modal then ma.open_modal("add_pane") end
+      elseif id == "model" then
+        if ma.open_modal then ma.open_modal("model") end
+      elseif id == "location" then
+        if ma.open_modal then ma.open_modal("location") end
+      elseif id == "project" then
+        if ma.open_modal then ma.open_modal("project") end
+      elseif id == "steps" then
+        if ma.open_steps then ma.open_steps() end
+      elseif id == "info" then
+        if ma.execute_add_pane then ma.execute_add_pane({ id = "info" }) end
+      elseif id == "changes" then
+        if ma.execute_add_pane then ma.execute_add_pane({ id = "changes" }) end
+      elseif id == "terminal" then
+        if ma.open_terminal then ma.open_terminal() end
+      elseif id == "files" then
+        if ma.execute_add_pane then ma.execute_add_pane({ id = "files" }) end
+      elseif id == "share" then
+        if ma.open_modal then ma.open_modal("share") end
+      elseif id == "compose_nvim" then
+        if ma.open_compose_nvim then ma.open_compose_nvim() end
+      elseif id == "toggle_mode" then
+        if ma.toggle_chat_mode then ma.toggle_chat_mode() end
+      elseif id == "search" then
+        if ma.open_modal then
+          ma.open_modal("search", { mode = "search", title = "Search" })
+        else
+          ctx.open_modal(anchor, "search", nil, nil, { mode = "search", title = "Search" })
+        end
+      elseif id == "home" then
+        hub.navigate(anchor, { mode = "home", title = "Home" })
+      elseif id == "focus_rail" then
+        hub.focus_rail(anchor)
+      elseif id == "widget_send" and cb_actions.send then
+        cb_actions.send()
+      elseif id == "widget_nvim" and cb_actions.edit_nvim then
+        cb_actions.edit_nvim()
+      elseif id == "widget_raw" and cb_actions.open_raw then
+        cb_actions.open_raw()
+      elseif id == "thing_rex_widget" and cb_actions.open_rex_widget then
+        cb_actions.open_rex_widget()
+      elseif id == "thing_browser" and cb_actions.open_browser then
+        cb_actions.open_browser()
+      elseif id == "thing_external" and cb_actions.open_external then
+        cb_actions.open_external()
+      elseif id == "thing_nvim" and cb_actions.edit_nvim then
+        cb_actions.edit_nvim()
+      elseif id == "close_split" and cb_actions.close then
+        cb_actions.close()
+      end
+    end)
+  end
+
+  local context_menu = {
+    move = function(block, delta)
+      local items = build_context_menu_items(block.cache.extra)
+      if #items > 0 then
+        block.cache.sel = math.max(1, math.min(#items, (block.cache.sel or 1) + delta))
+        block:redraw()
+      end
+    end,
+    activate_row = function(block, _, it)
+      execute_context_menu_action(block, it)
+    end,
+    key = function(block, _, k, ch)
+      local items = build_context_menu_items(block.cache.extra)
+      if ch == "j" or k == "down" then
+        if #items > 0 then
+          block.cache.sel = math.max(1, math.min(#items, (block.cache.sel or 1) + 1))
+          block:redraw()
+        end
+      elseif ch == "k" or k == "up" then
+        if #items > 0 then
+          block.cache.sel = math.max(1, math.min(#items, (block.cache.sel or 1) - 1))
+          block:redraw()
+        end
+      elseif k == "enter" then
+        execute_context_menu_action(block, items[block.cache.sel or 1])
+      end
+    end,
+    draw = function(block, frame)
+      local st = ui.styles
+      local extra = block.cache.extra or {}
+      local mode = extra.mode or "chat"
+      local top, rest = frame:cut_top(2)
+
+      local header_title = "⋯ Menu"
+      if mode == "chat" then
+        header_title = "⋯ Chat Actions"
+      elseif mode == "start" then
+        header_title = "⋯ New Session"
+      elseif mode == "widget" then
+        header_title = "⊞ " .. tostring(extra.title or "TUI Widget")
+      elseif mode == "thing" then
+        header_title = "⋯ " .. tostring(extra.title or "Thing")
+      end
+
+      top:row(1):print(2, 1, st.accent(header_title))
+      top:row(1):print_right(1, st.dim(mode .. " "))
+      ui.hline(top:row(2), 1, st.border_focus)
+
+      local mid, foot = rest:cut_bottom(1)
+      local toast_row
+      if block.cache.toast then mid, toast_row = mid:cut_bottom(1) end
+
+      local items = build_context_menu_items(extra)
+      block.cache.items = items
+      if (block.cache.sel or 1) > #items then block.cache.sel = math.max(1, #items) end
+
+      if #items == 0 then
+        mid:print(2, 2, st.dim("No actions available."))
+        block.cache.list = nil
+      else
+        local show_desc = (mid.width >= 50)
+        local litems = {}
+        for _, it in ipairs(items) do
+          if show_desc then
+            litems[#litems + 1] = {
+              (it.icon_st or st.plain)(" " .. (it.icon or "·")),
+              st.bold(it.label),
+              st.dim(it.desc or ""),
+            }
+          else
+            litems[#litems + 1] = {
+              (it.icon_st or st.plain)(" " .. (it.icon or "·")),
+              st.bold(it.label),
+            }
+          end
+        end
+        block.cache.list = mid:list{
+          items = litems,
+          columns = show_desc and {
+            { width = 3 },
+            { width = 28 },
+            { width = "auto" },
+          } or {
+            { width = 3 },
+            { width = "auto" },
+          },
+          selected = block.cache.sel or 1,
+        }
+      end
+
+      if toast_row then toast_row:print(2, 1, (block.cache.toast_err and st.err or st.ok)(block.cache.toast)) end
+      foot:hints{
+        { key = "j/k", label = "move" },
+        { key = "↵", label = "run" },
+        { key = "Esc/q", label = "close" },
+      }
+    end,
+  }
+
   return {
     model = model,
     location = location,
     project = project,
     add_pane = add_pane,
     rail_menu = rail_menu,
+    context_menu = context_menu,
   }
 end
 

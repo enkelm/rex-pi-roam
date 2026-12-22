@@ -1,7 +1,7 @@
 -- Native Rex floating window block (`com.enkelm.piroam.modal`).
 -- Renders Pi Roam pickers & popups cleanly in native Rex floating layers (`rex.session.new_layer`)
 -- over Chat & Rail instead of overtaking the entire pane:
---   Pickers (lib/modals/pickers.lua): model | location | project | add_pane | rail_menu
+--   Pickers (lib/modals/pickers.lua): model | location | project | add_pane | rail_menu | context_menu
 --   Panels  (lib/modals/panels.lua):  search | steps | figures | subagents | inbox | plugins | share | text_popup
 
 local bridge = require("rex-pi-roam.lib.bridge")
@@ -23,26 +23,28 @@ M.BOUNDS = {
   steps      = { 0.14, 0.10, 0.72, 0.78 },
   location   = { 0.22, 0.18, 0.56, 0.58 },
   project    = { 0.24, 0.18, 0.52, 0.56 },
-  rail_menu  = { 0.25, 0.20, 0.50, 0.54 },
-  plugins    = { 0.16, 0.12, 0.68, 0.72 },
-  text_popup = { 0.18, 0.14, 0.64, 0.70 },
-  share      = { 0.22, 0.16, 0.56, 0.60 },
+  rail_menu    = { 0.25, 0.20, 0.50, 0.54 },
+  context_menu = { 0.32, 0.22, 0.36, 0.48 },
+  plugins      = { 0.16, 0.12, 0.68, 0.72 },
+  text_popup   = { 0.18, 0.14, 0.64, 0.70 },
+  share        = { 0.22, 0.16, 0.56, 0.60 },
 }
 
 M.LABELS = {
-  model      = "Choose Model",
-  add_pane   = "+ Add Pane",
-  search     = "Search Pi Roam",
-  figures    = "Context & Cost",
-  subagents  = "Subagents",
-  inbox      = "Inbox",
-  steps      = "Steps Inspector",
-  location   = "Working Folder & Machine",
-  project    = "Choose Project",
-  rail_menu  = "Actions",
-  plugins    = "Plugins",
-  text_popup = "Summary",
-  share      = "Share & Presence",
+  model        = "Choose Model",
+  add_pane     = "+ Add Pane",
+  search       = "Search Pi Roam",
+  figures      = "Context & Cost",
+  subagents    = "Subagents",
+  inbox        = "Inbox",
+  steps        = "Steps Inspector",
+  location     = "Working Folder & Machine",
+  project      = "Choose Project",
+  rail_menu    = "Actions",
+  context_menu = "Menu",
+  plugins      = "Plugins",
+  text_popup   = "Summary",
+  share        = "Share & Presence",
 }
 
 local function set_toast(block, msg, is_err)
@@ -132,6 +134,17 @@ local function skip_headers(items, cur, delta)
   return idx
 end
 
+local function open_modal(anchor_block_id, kind, extra, custom_label, fallback_target)
+  local ok = hub.open_float(anchor_block_id, {
+    kind = kind,
+    label = custom_label or M.LABELS[kind] or "Pi Roam",
+    extra = extra,
+  }, M.BOUNDS[kind])
+  if not ok and fallback_target then
+    hub.navigate(anchor_block_id, fallback_target)
+  end
+end
+
 local ctx = {
   set_toast = set_toast,
   close_self = close_self,
@@ -142,6 +155,7 @@ local ctx = {
   source_entries = source_entries,
   toast_workspace = toast_workspace,
   skip_headers = skip_headers,
+  open_modal = open_modal,
 }
 
 local handlers = {}
@@ -176,7 +190,7 @@ function M.register()
     options = {
       type = "object",
       properties = {
-        kind = { type = "string", description = "model, add_pane, project, search, figures, subagents, inbox, steps, location, rail_menu, plugins, share, or text_popup." },
+        kind = { type = "string", description = "model, add_pane, project, search, figures, subagents, inbox, steps, location, rail_menu, context_menu, plugins, share, or text_popup." },
         source_block_id = { type = "string" },
       },
     },
@@ -236,7 +250,7 @@ function M.register()
           return
         end
 
-        if kind ~= "press" or (btn ~= nil and btn ~= "left") then return end
+        if not ui.is_left_click(ev) then return end
         local x, y = tonumber(ev.x) or 0, tonumber(ev.y) or 0
 
         if h and h.mouse and h.mouse(block, x, y) then
