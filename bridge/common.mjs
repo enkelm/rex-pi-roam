@@ -97,14 +97,7 @@ async function validateToken(port, token) {
   }
 }
 
-export async function loadOrBootstrapToken(port) {
-  try {
-    const existing = (await fsp.readFile(TOKEN_FILE, "utf8")).trim();
-    if (existing && (await validateToken(port, existing))) return existing;
-  } catch {
-    // not cached yet
-  }
-
+export async function mintOwnerSignInUrl() {
   const ans = await queryServerSock({ kind: "command", name: "owner-link" });
   const link = ans?.value ?? ans?.link ?? (typeof ans === "string" ? ans : null);
   const urlStr = typeof link === "string" ? link : link?.url || link?.link;
@@ -113,6 +106,19 @@ export async function loadOrBootstrapToken(port) {
   }
   const hashIdx = urlStr.indexOf("#");
   if (hashIdx === -1) throw new Error("owner-link URL missing fragment token");
+  return urlStr;
+}
+
+export async function loadOrBootstrapToken(port) {
+  try {
+    const existing = (await fsp.readFile(TOKEN_FILE, "utf8")).trim();
+    if (existing && (await validateToken(port, existing))) return existing;
+  } catch {
+    // not cached yet
+  }
+
+  const urlStr = await mintOwnerSignInUrl();
+  const hashIdx = urlStr.indexOf("#");
   const oneTime = urlStr.slice(hashIdx + 1).trim();
 
   const res = await fetch(`http://127.0.0.1:${port}/_pi-roam/sign-in/owner/`, {

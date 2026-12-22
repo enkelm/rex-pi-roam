@@ -17,23 +17,25 @@ local M = {}
 local DETAIL_NAMES = { "Answers", "Standard", "Thinking", "Every step" }
 
 local SLASH_COMMANDS = {
-  { cmd = "/compact",  args = "[note]", desc = "Compact context",         takes_args = true },
-  { cmd = "/model",    args = "",       desc = "Choose model & thinking" },
-  { cmd = "/steps",    args = "",       desc = "Inspect tool steps" },
-  { cmd = "/folder",   args = "",       desc = "Working folder & machine" },
-  { cmd = "/plugins",  args = "",       desc = "Manage Pi Roam plugins" },
-  { cmd = "/share",    args = "",       desc = "Presence, elevations & roles" },
-  { cmd = "/terminal", args = "",       desc = "Pi Roam PTY terminal",    aliases = { "/term" } },
-  { cmd = "/shell",    args = "",       desc = "Local shell in folder" },
-  { cmd = "/files",    args = "",       desc = "Rex File Browser" },
-  { cmd = "/changes",  args = "",       desc = "Git changes & diffs" },
-  { cmd = "/info",     args = "",       desc = "Session overview & usage" },
-  { cmd = "/new",      args = "",       desc = "Start a new session" },
-  { cmd = "/home",     args = "",       desc = "Pi Roam Home" },
-  { cmd = "/settings", args = "",       desc = "Workspace settings" },
-  { cmd = "/inbox",    args = "",       desc = "Open Inbox" },
-  { cmd = "/search",   args = "",       desc = "Global search" },
-  { cmd = "/clear",    args = "",       desc = "Clear composer input" },
+  { cmd = "/compact",        args = "[note]", desc = "Compact context",                 takes_args = true },
+  { cmd = "/model",          args = "",       desc = "Choose model & thinking" },
+  { cmd = "/steps",          args = "",       desc = "Inspect tool steps" },
+  { cmd = "/folder",         args = "",       desc = "Working folder & machine" },
+  { cmd = "/plugins",        args = "",       desc = "Manage Pi Roam plugins" },
+  { cmd = "/share",          args = "",       desc = "Presence, elevations & roles" },
+  { cmd = "/browser",        args = "",       desc = "Open session in embedded browser" },
+  { cmd = "/browser-signin", args = "",       desc = "Sign in embedded browser (owner)" },
+  { cmd = "/terminal",       args = "",       desc = "Pi Roam PTY terminal",            aliases = { "/term" } },
+  { cmd = "/shell",          args = "",       desc = "Local shell in folder" },
+  { cmd = "/files",          args = "",       desc = "Rex File Browser" },
+  { cmd = "/changes",        args = "",       desc = "Git changes & diffs" },
+  { cmd = "/info",           args = "",       desc = "Session overview & usage" },
+  { cmd = "/new",            args = "",       desc = "Start a new session" },
+  { cmd = "/home",           args = "",       desc = "Pi Roam Home" },
+  { cmd = "/settings",       args = "",       desc = "Workspace settings" },
+  { cmd = "/inbox",          args = "",       desc = "Open Inbox" },
+  { cmd = "/search",         args = "",       desc = "Global search" },
+  { cmd = "/clear",          args = "",       desc = "Clear composer input" },
 }
 
 local function set_toast(block, msg, is_err)
@@ -816,6 +818,27 @@ local function execute_add_pane(block, item)
       kind = item.thing.kind,
       title = item.thing.name,
     }, { direction = "horizontal", side = "after", ratio = 0.55 })
+  elseif item.id == "open_web_thing" and item.thing then
+    local th = item.thing
+    local ws = (th.from and th.from ~= "" and th.from) or block.state.session or ""
+    ui.open_pi_url_in_browser(block.id, { workspace = ws, thing = th.thing }, {
+      block = block,
+      label = th.name or "Web Thing",
+      on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+    })
+  elseif item.id == "browser_session" then
+    local ws = block.state.session or ""
+    local lbl = (block.state.title ~= "" and block.state.title) or "Pi Roam"
+    ui.open_pi_url_in_browser(block.id, { workspace = ws }, {
+      block = block,
+      label = lbl,
+      on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+    })
+  elseif item.id == "browser_signin" then
+    ui.open_pi_signin_in_browser(block.id, {
+      block = block,
+      on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+    })
   end
   block:redraw()
 end
@@ -957,6 +980,16 @@ local function run_slash_command(block, text)
     block:redraw()
     open_native_modal(block, "share")
     return true
+  elseif cl == "/browser" then
+    block.cache.composer.text = ""
+    block:redraw()
+    execute_add_pane(block, { id = "browser_session" })
+    return true
+  elseif cl == "/browser-signin" then
+    block.cache.composer.text = ""
+    block:redraw()
+    execute_add_pane(block, { id = "browser_signin" })
+    return true
   elseif cl == "/compact" then
     if block.state.mode ~= "chat" then
       set_toast(block, "/compact works inside an active Chat session", true)
@@ -1044,6 +1077,16 @@ local function first_running_terminal(data)
     end
   end
   return nil
+end
+
+local function session_web_things(data)
+  local out = {}
+  for _, th in ipairs((data and data.things) or {}) do
+    if type(th) == "table" and ui.is_web_thing_kind(th.kind) and not th.hidden and th.thing then
+      out[#out + 1] = th
+    end
+  end
+  return out
 end
 
 local function open_or_attach_terminal(block)
@@ -1319,7 +1362,7 @@ local function draw_slash_popup(block, popup_area, matches)
     block.cache.slash_list = inner:list{
       items = litems,
       columns = {
-        { width = 11 },
+        { width = 16 },
         { width = 8 },
         { width = "auto" },
       },
@@ -1440,6 +1483,39 @@ local function draw_composer_dock(block, area, opts, start_y)
       local tw = rex.text.width(t_full)
       block.cache.hit.running_term = { y = cur_y, x1 = col_x0 + lx, x2 = col_x0 + lx + tw - 1, terminal = opts.running_term.terminal }
       lx = lx + tw + 2
+    end
+    local wthings = opts.web_things or {}
+    if #wthings > 0 then
+      local icon, chip_lbl, chip_st
+      if #wthings == 1 then
+        local wt = wthings[1]
+        local is_canvas = (wt.kind == "pi.canvas.board")
+        icon = is_canvas and "◫ " or "◈ "
+        chip_st = is_canvas and st.cyan or st.thing
+        local nm = tostring(wt.name or (is_canvas and "Canvas" or "Widget"))
+        if #nm > 18 then nm = nm:sub(1, 17) .. "…" end
+        chip_lbl = icon .. nm
+      else
+        local all_widgets, all_boards = true, true
+        for _, wt in ipairs(wthings) do
+          if wt.kind ~= "pi.html-widgets.widget" then all_widgets = false end
+          if wt.kind ~= "pi.canvas.board" then all_boards = false end
+        end
+        if all_boards then
+          chip_lbl = "◫ Boards (" .. tostring(#wthings) .. ")"
+          chip_st = st.cyan
+        elseif all_widgets then
+          chip_lbl = "◈ Widgets (" .. tostring(#wthings) .. ")"
+          chip_st = st.thing
+        else
+          chip_lbl = "◈ Web (" .. tostring(#wthings) .. ")"
+          chip_st = st.accent
+        end
+      end
+      dock_row:print(lx, 1, chip_st(chip_lbl))
+      local ww = rex.text.width(chip_lbl)
+      block.cache.hit.web_things = { y = cur_y, x1 = col_x0 + lx, x2 = col_x0 + lx + ww - 1, things = wthings }
+      lx = lx + ww + 2
     end
     if opts.subagent_count and opts.subagent_count > 0 then
       local s_lbl = "▸ Subagents · " .. tostring(opts.subagent_count) .. " (B)"
@@ -1775,6 +1851,7 @@ local function draw_chat(block, frame)
     location_label = loc_lbl,
     figures = data.figures,
     running_term = first_running_terminal(data),
+    web_things = session_web_things(data),
     subagent_count = #(data.subagents or {}),
     elevation_count = #(data.elevations or {}),
     presence_count = (data.presence and tonumber(data.presence.count)) or 0,
@@ -2048,6 +2125,15 @@ function M.register()
         if mode == "chat" or mode == "start" then
           if in_rect(x, y, hit.running_term) and mode == "chat" then
             execute_add_pane(block, { id = "attach_term", terminal = hit.running_term.terminal })
+            return
+          end
+          if in_rect(x, y, hit.web_things) and mode == "chat" then
+            local wts = hit.web_things.things or {}
+            if #wts == 1 then
+              execute_add_pane(block, { id = "open_web_thing", thing = wts[1] })
+            elseif #wts > 1 then
+              open_native_modal(block, "add_pane")
+            end
             return
           end
           if (in_rect(x, y, hit.elevations) or in_rect(x, y, hit.share)) and mode == "chat" then

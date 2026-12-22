@@ -165,6 +165,57 @@ local function format_thing_text(block)
     return txt
   end
 
+  if kind == "pi.html-widgets.widget" then
+    local ver = content.version or 1
+    local updated = content.writtenAt and ui.time_ago(content.writtenAt) or ""
+    local lines = {
+      "Version:    v" .. tostring(ver) .. (updated ~= "" and ("  (updated " .. updated .. ")") or ""),
+      "Frames:     " .. tostring(content.framesCount or 0) .. " open · " .. tostring(content.presentCount or 0) .. " present",
+    }
+    local errs = type(content.errors) == "table" and content.errors or {}
+    if #errs > 0 then
+      lines[#lines + 1] = ""
+      lines[#lines + 1] = "Runtime / CSP Errors (" .. tostring(#errs) .. "):"
+      for _, e in ipairs(errs) do
+        lines[#lines + 1] = "  [" .. tostring(e.kind or "error") .. "] " .. tostring(e.text or "")
+      end
+    end
+    if content.error then
+      lines[#lines + 1] = ""
+      lines[#lines + 1] = "Read note:  " .. tostring(content.error)
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "HTML Source:"
+    lines[#lines + 1] = string.rep("─", 48)
+    local html = content.html or ""
+    lines[#lines + 1] = html ~= "" and html or "(HTML source unavailable — press B to render in browser or E to write new HTML)"
+    return table.concat(lines, "\n")
+  end
+
+  if kind == "pi.canvas.board" then
+    local count = tonumber(content.itemCount) or 0
+    local here_n = tonumber(content.hereCount) or 0
+    local lines = {
+      "Items:      " .. tostring(count),
+      "Viewers:    " .. tostring(here_n) .. ((type(content.viewers) == "table" and #content.viewers > 0) and (" (" .. table.concat(content.viewers, ", ") .. ")") or ""),
+    }
+    if type(content.byKind) == "table" then
+      local parts = {}
+      local ks = {}
+      for k in pairs(content.byKind) do ks[#ks + 1] = k end
+      table.sort(ks)
+      for _, k in ipairs(ks) do
+        parts[#parts + 1] = tostring(k) .. ": " .. tostring(content.byKind[k])
+      end
+      if #parts > 0 then
+        lines[#lines + 1] = "Breakdown:  " .. table.concat(parts, " · ")
+      end
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "Press B to open this Canvas board in " .. ui.browser_label() .. ", O for external browser, or S to sign in."
+    return table.concat(lines, "\n")
+  end
+
   local lines = {
     "Name:       " .. tostring(row.name or block.state.title or "(unnamed)"),
     "Kind:       " .. tostring(kind),
@@ -395,8 +446,46 @@ function M.register()
         if not ev then return end
         local kind = ev.kind or ev.action or ev.type or ""
         if kind ~= "press" or (ev.button ~= nil and ev.button ~= "left") then return end
+        local x, y = tonumber(ev.x) or 0, tonumber(ev.y) or 0
+        for _, bh in ipairs(block.cache.banner_hits or {}) do
+          if y == bh.y and x >= bh.x1 and x <= bh.x2 then
+            local data = block.cache.data or {}
+            local tkind = data.kind or block.state.kind or ""
+            local ws = (data.row and data.row.from and data.row.from ~= "" and data.row.from) or block.state.workspace or ""
+            local ttl = (data.row and data.row.name) or block.state.title or "Thing"
+            if bh.id == "browser" then
+              ui.open_pi_url_in_browser(block.id, { workspace = ws, thing = block.state.thing }, {
+                block = block,
+                label = ttl,
+                on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+              })
+            elseif bh.id == "external" then
+              ui.open_pi_url_in_browser(block.id, { workspace = ws, thing = block.state.thing }, {
+                block = block,
+                external = true,
+                label = ttl,
+                on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+              })
+            elseif bh.id == "signin" then
+              ui.open_pi_signin_in_browser(block.id, {
+                block = block,
+                on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+              })
+            elseif bh.id == "edit_html" and tkind == "pi.html-widgets.widget" then
+              ui.open_nvim_editor(block, {
+                thing = block.state.thing,
+                kind = tkind,
+                workspace = ws,
+                content = (data.content and data.content.html) or "",
+                title = ttl,
+                on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+              })
+            end
+            return
+          end
+        end
         if block.cache.list then
-          local ok, idx = pcall(function() return block.cache.list:at(tonumber(ev.x) or 0, tonumber(ev.y) or 0) end)
+          local ok, idx = pcall(function() return block.cache.list:at(x, y) end)
           if ok and type(idx) == "number" and idx >= 1 then
             block.cache.selected = idx
             toggle_selected_switch(block)
@@ -444,6 +533,44 @@ function M.register()
           return
         elseif k == "space" or ch == " " or k == "enter" then
           toggle_selected_switch(block)
+          return
+        end
+      end
+
+      if ui.is_web_thing_kind(kind) then
+        local data = block.cache.data or {}
+        local ws = (data.row and data.row.from and data.row.from ~= "" and data.row.from) or block.state.workspace or ""
+        local ttl = (data.row and data.row.name) or block.state.title or "Web Thing"
+        if ch == "B" then
+          ui.open_pi_url_in_browser(block.id, { workspace = ws, thing = block.state.thing }, {
+            block = block,
+            label = ttl,
+            on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+          })
+          return
+        elseif ch == "O" then
+          ui.open_pi_url_in_browser(block.id, { workspace = ws, thing = block.state.thing }, {
+            block = block,
+            external = true,
+            label = ttl,
+            on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+          })
+          return
+        elseif ch == "S" then
+          ui.open_pi_signin_in_browser(block.id, {
+            block = block,
+            on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+          })
+          return
+        elseif ch == "E" and kind == "pi.html-widgets.widget" then
+          ui.open_nvim_editor(block, {
+            thing = block.state.thing,
+            kind = kind,
+            workspace = ws,
+            content = (data.content and data.content.html) or "",
+            title = ttl,
+            on_toast = function(msg, is_err) set_toast(block, msg, is_err) end,
+          })
           return
         end
       end
@@ -535,6 +662,45 @@ function M.register()
         mid, toast_area = mid:cut_bottom(1)
       end
 
+      block.cache.banner_hits = {}
+      if ui.is_web_thing_kind(kind) and mid.height >= 4 then
+        local banner
+        banner, mid = mid:cut_top(2)
+        local brow = banner:row(1)
+        local content = data.content or {}
+        local engine_lbl = ui.browser_label()
+        local is_widget = (kind == "pi.html-widgets.widget")
+        local lx = 2
+        local lead = is_widget
+          and ("◈ v" .. tostring(content.version or 1))
+          or ("◫ " .. tostring(content.itemCount or 0) .. " items")
+        brow:print(lx, 1, (is_widget and st.thing or st.cyan)(lead))
+        lx = lx + rex.text.width(lead) + 2
+
+        local btns = {
+          { id = "browser",  text = "[B] " .. engine_lbl, style = st.accent },
+          { id = "external", text = "[O] External",       style = st.link },
+          { id = "signin",   text = "[S] Sign In",        style = st.warn_bold },
+        }
+        if is_widget then
+          btns[#btns + 1] = { id = "edit_html", text = "[E] nvim HTML", style = st.ok }
+        end
+        for _, b in ipairs(btns) do
+          local bw = rex.text.width(b.text)
+          if lx + bw <= brow.width then
+            brow:print(lx, 1, b.style(b.text))
+            block.cache.banner_hits[#block.cache.banner_hits + 1] = {
+              id = b.id,
+              y = 3,
+              x1 = lx,
+              x2 = lx + bw - 1,
+            }
+            lx = lx + bw + 2
+          end
+        end
+        ui.hline(banner:row(2), 1, st.divider)
+      end
+
       block.cache.list = nil
       if (is_switch_kind(kind) or is_defaults_kind(kind)) and #(block.cache.switch_rows or {}) > 0 then
         local rows = block.cache.switch_rows
@@ -581,6 +747,23 @@ function M.register()
           { key = "j/k", label = "move" },
           { key = "H", label = "hide here" },
           { key = "y", label = "copy" },
+          { key = "q", label = "close" },
+        }
+      elseif kind == "pi.html-widgets.widget" then
+        hints_area:hints{
+          { key = "B", label = ui.browser_label() },
+          { key = "O", label = "external" },
+          { key = "S", label = "sign in" },
+          { key = "E", label = "nvim HTML" },
+          { key = "j/k", label = "scroll" },
+          { key = "q", label = "close" },
+        }
+      elseif kind == "pi.canvas.board" then
+        hints_area:hints{
+          { key = "B", label = ui.browser_label() },
+          { key = "O", label = "external" },
+          { key = "S", label = "sign in" },
+          { key = "j/k", label = "scroll" },
           { key = "q", label = "close" },
         }
       elseif kind == "pi.markdown-documents.document" or kind == "pi.prompt.instructions" then

@@ -17,6 +17,7 @@ local queued_msgs = {}   -- messages queued while bridge is starting
 M.status = {
   connected = false,
   port = 8799,
+  baseUrl = "http://127.0.0.1:8799",
   me = nil,
   error = "Connecting to Pi Roam…",
 }
@@ -146,9 +147,11 @@ local function handle_line(line)
   end
 
   if msg.event == "status" then
+    local p = msg.port or M.status.port or 8799
     M.status = {
       connected = msg.connected == true,
-      port = msg.port or M.status.port,
+      port = p,
+      baseUrl = msg.baseUrl or ("http://127.0.0.1:" .. tostring(p)),
       me = msg.me or M.status.me,
       error = msg.error,
     }

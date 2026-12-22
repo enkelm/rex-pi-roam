@@ -56,16 +56,19 @@ end
 local function build_rail_menu_actions(row)
   local st = ui.styles
   if not row then return {} end
+  local browser_lbl = ui.browser_label()
   local out = {}
   if row.kind == "session" then
-    out[#out + 1] = { id = "open",       icon = "▸", icon_st = st.accent,     label = "Open in Main",       desc = "Switch workspace to session" }
-    out[#out + 1] = { id = "open_split", icon = "⊞", icon_st = st.cyan,       label = "Open in Split",      desc = "Open beside current pane" }
-    out[#out + 1] = { id = "pin",        icon = "★", icon_st = st.pin_star,   label = row.pinned and "Unpin Session" or "Pin Session", desc = "Toggle Pinned section" }
-    out[#out + 1] = { id = "rename",     icon = "✎", icon_st = st.plain,      label = "Rename…",            desc = "Change session title" }
-    out[#out + 1] = { id = "move",       icon = "↪", icon_st = st.project,    label = "Move to project…",   desc = "Move under Root or another Project" }
-    out[#out + 1] = { id = "settings",   icon = "⚙", icon_st = st.thing,      label = "Session Settings",   desc = "Inspect Things & defaults" }
-    out[#out + 1] = { id = "archive",    icon = "▤", icon_st = st.warn,       label = "Archive",            desc = "Move to Archive fold" }
-    out[#out + 1] = { id = "delete",     icon = "✕", icon_st = st.err_bold,   label = "Delete…",            desc = "Permanently remove session" }
+    out[#out + 1] = { id = "open",          icon = "▸", icon_st = st.accent,     label = "Open in Main",             desc = "Switch workspace to session" }
+    out[#out + 1] = { id = "open_split",    icon = "⊞", icon_st = st.cyan,       label = "Open in Split",            desc = "Open beside current pane" }
+    out[#out + 1] = { id = "open_browser",  icon = "◎", icon_st = st.accent,     label = "Open in Embedded Browser", desc = "Open in " .. browser_lbl .. " split" }
+    out[#out + 1] = { id = "open_external", icon = "↗", icon_st = st.link,       label = "Open in External Browser", desc = "Open via rex open" }
+    out[#out + 1] = { id = "pin",           icon = "★", icon_st = st.pin_star,   label = row.pinned and "Unpin Session" or "Pin Session", desc = "Toggle Pinned section" }
+    out[#out + 1] = { id = "rename",        icon = "✎", icon_st = st.plain,      label = "Rename…",                  desc = "Change session title" }
+    out[#out + 1] = { id = "move",          icon = "↪", icon_st = st.project,    label = "Move to project…",         desc = "Move under Root or another Project" }
+    out[#out + 1] = { id = "settings",      icon = "⚙", icon_st = st.thing,      label = "Session Settings",         desc = "Inspect Things & defaults" }
+    out[#out + 1] = { id = "archive",       icon = "▤", icon_st = st.warn,       label = "Archive",                  desc = "Move to Archive fold" }
+    out[#out + 1] = { id = "delete",        icon = "✕", icon_st = st.err_bold,   label = "Delete…",                  desc = "Permanently remove session" }
   elseif row.kind == "project" then
     out[#out + 1] = { id = "toggle_exp", icon = row.expanded and "▾" or "▸", icon_st = st.project, label = row.expanded and "Collapse Project" or "Expand Project", desc = "Toggle children in Rail" }
     out[#out + 1] = { id = "new_sess",   icon = "+", icon_st = st.new_action, label = "New Session here",   desc = "Start a session in this project" }
@@ -77,6 +80,10 @@ local function build_rail_menu_actions(row)
   elseif row.kind == "thing" then
     out[#out + 1] = { id = "open",       icon = "▸", icon_st = st.accent,     label = "Inspect / Edit",     desc = "Open Thing in Main" }
     out[#out + 1] = { id = "open_split", icon = "⊞", icon_st = st.cyan,       label = "Open in Split",      desc = "Open Thing in new split" }
+    if ui.is_web_thing_kind(row.thing_kind) then
+      out[#out + 1] = { id = "open_browser",  icon = "◎", icon_st = st.accent, label = "Open in Embedded Browser", desc = "Open in " .. browser_lbl .. " split" }
+      out[#out + 1] = { id = "open_external", icon = "↗", icon_st = st.link,   label = "Open in External Browser", desc = "Open via rex open" }
+    end
     out[#out + 1] = { id = "rename",     icon = "✎", icon_st = st.plain,      label = "Rename…",            desc = "Change Thing name" }
     out[#out + 1] = { id = "hide",       icon = "⊘", icon_st = st.warn,       label = (row.raw and row.raw.hidden) and "Enable here" or "Disable here", desc = "Toggle visibility in workspace" }
     if not (row.raw and row.raw.fixed) then
@@ -630,18 +637,53 @@ function M.new(ctx)
         desc = t.location and ui.short_path(t.location.folder) or "",
       }
     end
+    local browser_lbl = ui.browser_label()
     for _, th in ipairs(data.things or {}) do
-      if ui.is_content_kind(th.kind) and not th.hidden then
-        items[#items + 1] = {
-          id = "open_thing",
-          thing = th,
-          num = "≡",
-          num_st = ui.kind_style(th.kind),
-          label = "Thing: " .. (th.name or "(doc)"),
-          desc = ui.short_kind(th.kind),
-        }
+      if not th.hidden then
+        if th.kind == "pi.html-widgets.widget" then
+          items[#items + 1] = {
+            id = "open_web_thing",
+            thing = th,
+            num = "◈",
+            num_st = st.thing,
+            label = "Widget: " .. (th.name or "(widget)"),
+            desc = "Browser split (" .. browser_lbl .. ")",
+          }
+        elseif th.kind == "pi.canvas.board" then
+          items[#items + 1] = {
+            id = "open_web_thing",
+            thing = th,
+            num = "◫",
+            num_st = st.cyan,
+            label = "Canvas: " .. (th.name or "(board)"),
+            desc = "Browser split (" .. browser_lbl .. ")",
+          }
+        elseif ui.is_content_kind(th.kind) then
+          items[#items + 1] = {
+            id = "open_thing",
+            thing = th,
+            num = "≡",
+            num_st = ui.kind_style(th.kind),
+            label = "Thing: " .. (th.name or "(doc)"),
+            desc = ui.short_kind(th.kind),
+          }
+        end
       end
     end
+    items[#items + 1] = {
+      id = "browser_session",
+      num = "◎",
+      num_st = st.accent,
+      label = "Browser: Open Session Web View",
+      desc = "Open session in " .. browser_lbl,
+    }
+    items[#items + 1] = {
+      id = "browser_signin",
+      num = "✦",
+      num_st = st.warn_bold,
+      label = "Browser: Sign in Embedded Browser",
+      desc = "One-time owner link (" .. browser_lbl .. ")",
+    }
     return items
   end
 
@@ -711,7 +753,7 @@ function M.new(ctx)
         items = litems,
         columns = {
           { width = 3 },
-          { width = 26 },
+          { width = 34 },
           { width = "auto" },
         },
         selected = block.cache.sel or 1,
@@ -813,6 +855,21 @@ function M.new(ctx)
           bridge.request("mark_read", { session = row.session })
         elseif row.kind == "thing" then
           hub.navigate(anchor, { mode = "thing", workspace = row.workspace, thing = row.thing, kind = row.thing_kind, title = row.name }, { new_split = new_split })
+        end
+      elseif id == "open_browser" or id == "open_external" then
+        local req_args
+        if row.kind == "session" then
+          req_args = { workspace = row.session }
+        elseif row.kind == "thing" then
+          local ws = (row.raw and row.raw.from and row.raw.from ~= "" and row.raw.from) or row.workspace or ""
+          req_args = { workspace = ws, thing = row.thing }
+        end
+        if req_args then
+          ui.open_pi_url_in_browser(anchor, req_args, {
+            external = (id == "open_external"),
+            label = row.name or "Pi Roam",
+            on_toast = function(msg, is_err) toast_workspace(block, msg, is_err) end,
+          })
         end
       elseif id == "pin" and row.kind == "session" then
         local next_pin = not row.pinned
@@ -946,7 +1003,7 @@ function M.new(ctx)
             items = litems,
             columns = {
               { width = 3 },
-              { width = 20 },
+              { width = 26 },
               { width = "auto" },
             },
             selected = block.cache.sel or 1,

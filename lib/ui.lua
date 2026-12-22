@@ -216,6 +216,253 @@ function M.is_content_kind(kind)
     or kind == "pi.html-widgets.widget"
 end
 
+function M.is_web_thing_kind(kind)
+  return kind == "pi.html-widgets.widget" or kind == "pi.canvas.board"
+end
+
+local LADYBIRD_APP_BIN = "/Applications/Ladybird.app/Contents/MacOS/Ladybird"
+local cached_browser_auto = nil
+
+local function file_readable(path)
+  if not path or path == "" then return false end
+  local f = io.open(path, "r")
+  if f then f:close() return true end
+  return false
+end
+
+local function which_in_path(name)
+  local path_env = rex.exec.login_path()
+  local r = rex.exec({ "/bin/sh", "-c", 'command -v "$1"', "_", name }, {
+    env = { PATH = path_env },
+    timeout = 2,
+  })
+  if r and r.ok and r.stdout then
+    local bin = r.stdout:gsub("%s+$", "")
+    if bin ~= "" then return bin end
+  end
+  return nil
+end
+
+local function read_browser_config()
+  local home = os.getenv("HOME") or ""
+  local cfg_root = os.getenv("XDG_CONFIG_HOME") or (home ~= "" and (home .. "/.config") or "")
+  if cfg_root == "" then return nil end
+  local f = io.open(cfg_root .. "/rex/pi-roam-browser.json", "r")
+  if not f then return nil end
+  local raw = f:read("*a")
+  f:close()
+  if not raw or raw == "" then return nil end
+  local ok, decoded = pcall(rex.json.decode, raw)
+  if ok and type(decoded) == "table" then return decoded end
+  return nil
+end
+
+local function normalize_browser_engine(val)
+  if type(val) ~= "string" then return nil end
+  local v = val:lower():match("^%s*(.-)%s*$")
+  if v == "ladybird" or v == "terminal-browser" or v == "kb" or v == "external" then
+    return v
+  end
+  return nil
+end
+
+local function browser_display_label(engine)
+  if engine == "ladybird" then return "Ladybird" end
+  if engine == "terminal-browser" then return "terminal-browser" end
+  if engine == "kb" then return "kb" end
+  return "External"
+end
+
+-- Detect configured or installed embedded terminal browser engine.
+-- Priority: REX_PI_ROAM_BROWSER env > pi-roam-browser.json > Ladybird > terminal-browser > kb > external.
+function M.detect_browser(force)
+  if force then cached_browser_auto = nil end
+
+  local cfg = read_browser_config() or {}
+  local env_engine = normalize_browser_engine(os.getenv("REX_PI_ROAM_BROWSER"))
+  local cfg_engine = normalize_browser_engine(cfg.engine or cfg.browser)
+  local env_dpr = tonumber(os.getenv("REX_PI_ROAM_BROWSER_DPR") or "")
+  local env_profile = os.getenv("REX_PI_ROAM_BROWSER_PROFILE")
+  if env_profile == "" then env_profile = nil end
+
+  local info = {
+    profile = env_profile or cfg.profile or "rex",
+    dpr = env_dpr or tonumber(cfg.dpr) or 1,
+    ratio = tonumber(cfg.ratio) or 0.5,
+    bin = cfg.bin,
+  }
+
+  local chosen = env_engine or cfg_engine
+  if chosen then
+    info.engine = chosen
+    info.label = browser_display_label(chosen)
+    if chosen == "ladybird" and (not info.bin or info.bin == "") then
+      info.bin = LADYBIRD_APP_BIN
+    elseif (chosen == "terminal-browser" or chosen == "kb") and (not info.bin or info.bin == "") then
+      info.bin = which_in_path(chosen) or chosen
+    end
+    return chosen, info
+  end
+
+  if not cached_browser_auto then
+    if file_readable(LADYBIRD_APP_BIN) then
+      cached_browser_auto = { engine = "ladybird", bin = LADYBIRD_APP_BIN }
+    else
+      local tb = which_in_path("terminal-browser")
+      if tb then
+        cached_browser_auto = { engine = "terminal-browser", bin = tb }
+      else
+        local kb = which_in_path("kb")
+        if kb then
+          cached_browser_auto = { engine = "kb", bin = kb }
+        else
+          cached_browser_auto = { engine = "external", bin = nil }
+        end
+      end
+    end
+  end
+
+  info.engine = cached_browser_auto.engine
+  info.label = browser_display_label(info.engine)
+  info.bin = info.bin or cached_browser_auto.bin
+  return info.engine, info
+end
+
+function M.browser_label()
+  local _, info = M.detect_browser()
+  return (info and info.label) or "Browser"
+end
+
+local function schedule_async(block, fn)
+  if type(block) == "table" and type(block.after) == "function" then
+    block:after(0, fn)
+    return
+  end
+  local ok, hub = pcall(require, "rex-pi-roam.lib.hub")
+  if ok and hub and type(hub.defer_on_workspace) == "function" then
+    hub.defer_on_workspace(fn, 0)
+    return
+  end
+  rex.after(0, fn)
+end
+
+-- Open a URL in the user's external browser via `rex open`, falling back to macOS `open`.
+function M.open_external_url(url, opts)
+  if not url or url == "" then return false, "Missing URL" end
+  opts = opts or {}
+  local target_url = tostring(url)
+  local path_env = rex.exec.login_path()
+  schedule_async(opts.block, function()
+    local h, err = rex.exec.start({ "rex", "open", target_url }, {
+      env = { PATH = path_env },
+      timeout = 15,
+    })
+    local ok = false
+    if h then
+      local res = h:wait()
+      ok = (res and res.ok == true) or (res and res.code == 0)
+    else
+      rex.log("warn", "pi-roam rex open failed to start: " .. tostring(err))
+    end
+    if not ok then
+      local h2 = rex.exec.start({ "/usr/bin/open", target_url }, { timeout = 15 })
+      if h2 then h2:wait() end
+    end
+  end)
+  return true
+end
+
+-- Open a URL in an embedded terminal browser split (`com.superlogical.terminal.shell`),
+-- defaulting to Ladybird (`--headless=terminal --profile rex --device-pixel-ratio 1`),
+-- or falling back to `open_external_url` when engine is "external".
+function M.open_browser_split(anchor_block_id, url, label, opts)
+  if not url or url == "" then return nil, "Missing URL" end
+  opts = opts or {}
+  local engine, info = M.detect_browser()
+  if opts.engine then
+    engine = normalize_browser_engine(opts.engine) or engine
+  end
+  if engine == "external" then
+    return M.open_external_url(url)
+  end
+
+  local cmd
+  if engine == "ladybird" then
+    local bin = opts.bin or info.bin or LADYBIRD_APP_BIN
+    local profile = tostring(opts.profile or info.profile or "rex")
+    local dpr = tostring(opts.dpr or info.dpr or 1)
+    cmd = { bin, "--headless=terminal", "--profile", profile, "--device-pixel-ratio", dpr, tostring(url) }
+  elseif engine == "terminal-browser" then
+    cmd = { opts.bin or info.bin or "terminal-browser", tostring(url) }
+  elseif engine == "kb" then
+    cmd = { opts.bin or info.bin or "kb", tostring(url) }
+  else
+    return M.open_external_url(url)
+  end
+
+  local split_label = (label and label ~= "") and label or info.label or "Browser"
+  return M.open_split(anchor_block_id, "com.superlogical.terminal.shell", split_label, {
+    command = cmd,
+  }, {
+    direction = opts.direction or "horizontal",
+    side = opts.side or "after",
+    ratio = opts.ratio or info.ratio or 0.5,
+    focus = opts.focus ~= false,
+  })
+end
+
+-- Resolve a Pi Roam workspace or Thing URL via the bridge and open it in either
+-- the embedded browser split or the external browser (`opts.external = true`).
+-- Always launches the Rex split on a block coroutine (`block:after(0, ...)`) so yielding
+-- `rex.call` never runs inside the bridge RPC `pcall` callback.
+function M.open_pi_url_in_browser(anchor_block_id, req_args, opts)
+  opts = opts or {}
+  local bridge = require("rex-pi-roam.lib.bridge")
+  local on_toast = opts.on_toast or function() end
+  bridge.request("thing_url", req_args or {}, function(ok, res)
+    if not ok or type(res) ~= "table" or not res.url then
+      on_toast("Could not resolve Pi Roam URL: " .. tostring(res), true)
+      return
+    end
+    local target_url = res.url
+    if opts.external then
+      M.open_external_url(target_url, opts)
+      on_toast("Opened in external browser", false)
+      return
+    end
+    schedule_async(opts.block, function()
+      local sres, serr = M.open_browser_split(anchor_block_id, target_url, opts.label, opts)
+      if not sres then
+        on_toast("Browser launch failed: " .. tostring(serr), true)
+      end
+    end)
+  end)
+end
+
+-- Mint a one-time owner sign-in URL via the bridge and open it in the embedded browser
+-- (`Ladybird --profile rex`) so Pi Roam web views authenticate seamlessly.
+function M.open_pi_signin_in_browser(anchor_block_id, opts)
+  opts = opts or {}
+  local bridge = require("rex-pi-roam.lib.bridge")
+  local on_toast = opts.on_toast or function() end
+  bridge.request("owner_signin_url", {}, function(ok, res)
+    if not ok or type(res) ~= "table" or not res.url then
+      on_toast("Could not mint owner sign-in link: " .. tostring(res), true)
+      return
+    end
+    local target_url = res.url
+    local engine_lbl = M.browser_label()
+    schedule_async(opts.block, function()
+      local sres, serr = M.open_browser_split(anchor_block_id, target_url, opts.label or "Pi Roam · Sign In", opts)
+      if sres then
+        on_toast("Opened owner sign-in in " .. engine_lbl, false)
+      else
+        on_toast("Browser sign-in failed: " .. tostring(serr), true)
+      end
+    end)
+  end)
+end
+
 function M.time_ago(epoch_ms)
   if type(epoch_ms) ~= "number" or epoch_ms <= 0 then return "" end
   local now_s = os.time()
@@ -576,7 +823,8 @@ function M.open_nvim_editor(block, opts)
   local on_toast = opts.on_toast or function() end
 
   local safe_id = thing_id:gsub("[^%w%-_]", "_")
-  local tmp_path = "/tmp/rex-piroam-edit-" .. safe_id .. ".md"
+  local ext = (kind == "pi.html-widgets.widget") and ".html" or ".md"
+  local tmp_path = "/tmp/rex-piroam-edit-" .. safe_id .. ext
 
   local f, ferr = io.open(tmp_path, "wb")
   if not f then
@@ -645,6 +893,19 @@ function M.open_nvim_editor(block, opts)
           on_toast("Synced from Neovim", false)
         else
           on_toast("Neovim sync failed: " .. tostring(werr), true)
+        end
+      end)
+    elseif kind == "pi.html-widgets.widget" then
+      bridge.request("widget_write", {
+        workspace = workspace,
+        thing = thing_id,
+        html = new_text,
+      }, function(ok, werr)
+        saving = false
+        if ok then
+          on_toast("Saved new widget version from Neovim", false)
+        else
+          on_toast("Widget sync failed: " .. tostring(werr), true)
         end
       end)
     else

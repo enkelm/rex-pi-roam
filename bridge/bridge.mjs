@@ -10,6 +10,7 @@ import {
   findRuntimeNodeModules,
   importFromRuntime,
   connectChord,
+  mintOwnerSignInUrl,
   loadTerminalsContract,
   loadSessionDebugContract,
 } from "./common.mjs";
@@ -469,6 +470,8 @@ async function main() {
   const filesMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/files/contract.js").catch(() => ({}));
   const searchMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/search/contract.js").catch(() => ({}));
   const sessionsOwn = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/sessions/own.js").catch(() => ({}));
+  const htmlWidgetsMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/html-widgets/contract.js").catch(() => ({}));
+  const canvasMod = await importFromRuntime(nm, "@earendil-works/pi-roam/dist/plugins/canvas/contract.js").catch(() => ({}));
 
   const {
     Workspace,
@@ -499,14 +502,34 @@ async function main() {
     "pi.terminals.tools": terminalsMod.TerminalToolsKind,
     "pi.control.tools": control.PluginToolsKind,
   };
+  if (htmlWidgetsMod.WidgetKind) {
+    KIND_CONTRACTS["pi.html-widgets.widget"] = htmlWidgetsMod.WidgetKind;
+  }
+  if (canvasMod.BoardKind) {
+    KIND_CONTRACTS["pi.canvas.board"] = canvasMod.BoardKind;
+  }
 
   let client = null;
   let port = 8799;
+  let authToken = null;
   let meInfo = null;
   let kindsSnapshot = null;
   let inboxSnapshot = [];
   let connected = false;
   let reconnectTimer = null;
+
+  function baseUrlOf() {
+    return `http://127.0.0.1:${port}`;
+  }
+
+  function stripWidgetBridgeScript(framedHtml) {
+    if (typeof framedHtml !== "string") return "";
+    // Remove the single bridge <script> injected by Pi Roam's framedPage() helper.
+    return framedHtml.replace(
+      /<script>\(\(\) => \{\s*const channel = ["'][^"']*html-widgets[^"']*["'];[\s\S]*?post\(\{ kind: "ready" \}\);\s*\}\)\(\);<\/script>/,
+      "",
+    );
+  }
 
   const subs = new Map(); // subId -> { type, args, stop, push, extra }
 
@@ -628,13 +651,14 @@ async function main() {
         onClose: () => {
           if (client === res.host) {
             connected = false;
-            emit({ event: "status", connected: false, port, instance: PI_INSTANCE, error: "Disconnected; reconnecting…" });
+            emit({ event: "status", connected: false, port, baseUrl: baseUrlOf(), instance: PI_INSTANCE, error: "Disconnected; reconnecting…" });
             scheduleReconnect();
           }
         },
       });
       client = res.host;
       port = res.port;
+      authToken = res.token;
       connected = true;
 
       // Global Me
@@ -671,7 +695,7 @@ async function main() {
         });
       }
 
-      emit({ event: "status", connected: true, port, instance: PI_INSTANCE, me: meInfo });
+      emit({ event: "status", connected: true, port, baseUrl: baseUrlOf(), instance: PI_INSTANCE, me: meInfo });
 
       for (const [subId, entry] of [...subs.entries()]) {
         try { await entry.stop(); } catch {}
@@ -679,7 +703,7 @@ async function main() {
       }
     } catch (err) {
       connected = false;
-      emit({ event: "status", connected: false, port, instance: PI_INSTANCE, error: String(err?.message || err) });
+      emit({ event: "status", connected: false, port, baseUrl: baseUrlOf(), instance: PI_INSTANCE, error: String(err?.message || err) });
       scheduleReconnect();
     }
   }
@@ -727,6 +751,7 @@ async function main() {
             data: {
               instance: PI_INSTANCE,
               port,
+              baseUrl: baseUrlOf(),
               me: meInfo,
               pinned: pinnedRows,
               archived: archivedRows,
@@ -1195,6 +1220,98 @@ async function main() {
             };
             await readDoc();
             if (thingRef.text) watches.push(await startWatch(thingRef.text, ctx, () => readDoc()));
+          } else if (resolvedKind === "pi.html-widgets.widget") {
+            let lastFetchedVersion = null;
+            let cachedHtml = "";
+            let readError = null;
+
+            const readWidget = async (forceHtml = false) => {
+              const newest = safeClone(thingRef.newest?.value ?? null);
+              const errorsObj = safeClone(thingRef.errors?.value ?? null);
+              const framesArr = safeClone(thingRef.frames?.value ?? []) || [];
+              const presentArr = safeClone(thingRef.present?.value ?? []) || [];
+              const version = newest?.version ?? null;
+
+              if (forceHtml || version !== lastFetchedVersion) {
+                readError = null;
+                let fetched = false;
+                if (typeof thingRef.readVersion === "function") {
+                  try {
+                    const verRes = await thingRef.readVersion({}, ctx);
+                    if (verRes && typeof verRes.html === "string") {
+                      cachedHtml = verRes.html;
+                      lastFetchedVersion = verRes.version ?? version;
+                      fetched = true;
+                    }
+                  } catch {
+                    // readVersion may be restricted to agents (`source` tick); fall back to framed route
+                  }
+                }
+                if (!fetched && typeof thingRef.frame === "function") {
+                  try {
+                    const fr = await thingRef.frame({}, ctx);
+                    if (fr?.url) {
+                      const fetchUrl = fr.url.startsWith("http://") || fr.url.startsWith("https://")
+                        ? fr.url
+                        : `${baseUrlOf()}${fr.url.startsWith("/") ? "" : "/"}${fr.url}`;
+                      const headers = authToken ? { Authorization: `Bearer ${authToken}` } : {};
+                      const resp = await fetch(fetchUrl, { headers });
+                      if (resp.ok) {
+                        const raw = await resp.text();
+                        cachedHtml = stripWidgetBridgeScript(raw);
+                        lastFetchedVersion = fr.version ?? version;
+                        fetched = true;
+                      } else {
+                        readError = `HTTP ${resp.status} reading widget frame`;
+                      }
+                    }
+                  } catch (err) {
+                    readError = String(err?.message || err);
+                  }
+                }
+              }
+
+              content = {
+                type: "html_widget",
+                version: lastFetchedVersion ?? version ?? 1,
+                writtenAt: newest?.writtenAt ?? null,
+                html: cachedHtml,
+                errors: Array.isArray(errorsObj?.errors) ? errorsObj.errors : [],
+                errorVersion: errorsObj?.version ?? null,
+                framesCount: Array.isArray(framesArr) ? framesArr.length : 0,
+                presentCount: Array.isArray(presentArr) ? presentArr.length : 0,
+                error: readError,
+              };
+              pushNow();
+            };
+
+            if (thingRef.newest) watches.push(await startWatch(thingRef.newest, ctx, () => readWidget(false)));
+            if (thingRef.errors) watches.push(await startWatch(thingRef.errors, ctx, () => readWidget(false)));
+            if (thingRef.frames) watches.push(await startWatch(thingRef.frames, ctx, () => readWidget(false)));
+            if (thingRef.present) watches.push(await startWatch(thingRef.present, ctx, () => readWidget(false)));
+            await readWidget(true);
+          } else if (resolvedKind === "pi.canvas.board") {
+            const readBoard = () => {
+              const itemsVal = thingRef.items?.value;
+              const rows = Array.isArray(itemsVal) ? itemsVal : (itemsVal?.rows ?? []);
+              const hereVal = safeClone(thingRef.here?.value ?? []) || [];
+              const byKind = {};
+              for (const it of rows) {
+                const k = String(it?.kind || it?.type || "item");
+                byKind[k] = (byKind[k] || 0) + 1;
+              }
+              content = {
+                type: "canvas",
+                itemCount: rows.length,
+                byKind,
+                hereCount: Array.isArray(hereVal) ? hereVal.length : 0,
+                viewers: Array.isArray(hereVal) ? hereVal.map((v) => v?.name || v?.by || "").filter(Boolean) : [],
+              };
+              pushNow();
+            };
+            if (thingRef.items) watches.push(await startWatch(thingRef.items, ctx, () => readBoard()));
+            if (thingRef.here) watches.push(await startWatch(thingRef.here, ctx, () => readBoard()));
+            readBoard();
           } else {
             if (resolvedKind === "pi.sessions.defaults") {
               loadProviderModels(thingWs || PI_WORKSPACE, "new").then((m) => { models = m; pushNow(); }).catch(() => {});
@@ -1306,7 +1423,11 @@ async function main() {
     };
 
     try {
-      if (op === "ping") return reply(true, { connected, port, instance: PI_INSTANCE, me: meInfo });
+      if (op === "ping") return reply(true, { connected, port, baseUrl: baseUrlOf(), instance: PI_INSTANCE, me: meInfo });
+      if (op === "owner_signin_url") {
+        const url = await mintOwnerSignInUrl();
+        return reply(true, { url, baseUrl: baseUrlOf(), port });
+      }
       if (op === "sub") {
         await attachSub(args.sub, args.type, args);
         return reply(true, { sub: args.sub });
@@ -1325,6 +1446,16 @@ async function main() {
         return reply(true, { ok: true });
       }
       if (!connected || !client) throw new Error("Not connected to Pi Roam server");
+
+      if (op === "thing_url") {
+        const ws = await resolveConcreteWorkspace(args.workspace ?? PI_WORKSPACE);
+        const baseUrl = baseUrlOf();
+        const thingId = args.thing ? String(args.thing) : "";
+        const url = thingId
+          ? `${baseUrl}/at/w/${encodeURIComponent(ws)}/t/${encodeURIComponent(thingId)}`
+          : `${baseUrl}/at/w/${encodeURIComponent(ws)}`;
+        return reply(true, { url, baseUrl, workspace: ws, thing: thingId || null });
+      }
 
       if (op === "list_models") {
         const models = await loadProviderModels(args.workspace ?? PI_WORKSPACE, args.agents || "new");
@@ -1537,6 +1668,36 @@ async function main() {
         const ref = await holdAndGet(md.DocumentKind, { workspace: args.workspace ?? PI_WORKSPACE, thing: args.thing });
         try { await ref.writeText({ markdown: String(args.markdown ?? "") }, ctx); return reply(true, { ok: true }); }
         finally { ref.release?.(); }
+      }
+      if (op === "widget_write") {
+        if (!htmlWidgetsMod.WidgetKind) throw new Error("WidgetKind contract unavailable");
+        const ref = await holdAndGet(htmlWidgetsMod.WidgetKind, { workspace: args.workspace ?? PI_WORKSPACE, thing: args.thing });
+        try {
+          const version = await ref.writeVersion({ html: String(args.html ?? "") }, ctx);
+          return reply(true, { ok: true, version });
+        } finally { ref.release?.(); }
+      }
+      if (op === "write_thing") {
+        const kind = String(args.kind || "");
+        if (kind === "pi.html-widgets.widget") {
+          if (!htmlWidgetsMod.WidgetKind) throw new Error("WidgetKind contract unavailable");
+          const ref = await holdAndGet(htmlWidgetsMod.WidgetKind, { workspace: args.workspace ?? PI_WORKSPACE, thing: args.thing });
+          try {
+            const version = await ref.writeVersion({ html: String(args.html ?? args.content ?? "") }, ctx);
+            return reply(true, { ok: true, version });
+          } finally { ref.release?.(); }
+        }
+        if (kind === "pi.markdown-documents.document") {
+          const ref = await holdAndGet(md.DocumentKind, { workspace: args.workspace ?? PI_WORKSPACE, thing: args.thing });
+          try { await ref.writeText({ markdown: String(args.markdown ?? args.content ?? "") }, ctx); return reply(true, { ok: true }); }
+          finally { ref.release?.(); }
+        }
+        if (kind === "pi.prompt.instructions") {
+          const ref = await holdAndGet(prompt.InstructionsKind, { workspace: args.workspace ?? PI_WORKSPACE, thing: args.thing });
+          try { await ref.set({ text: String(args.text ?? args.content ?? "") }, ctx); return reply(true, { ok: true }); }
+          finally { ref.release?.(); }
+        }
+        throw new Error(`Unsupported write_thing kind: ${kind}`);
       }
       if (op === "instructions_set") {
         const ref = await holdAndGet(prompt.InstructionsKind, { workspace: args.workspace ?? PI_WORKSPACE, thing: args.thing });
